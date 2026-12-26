@@ -22,6 +22,7 @@ UPLOADS = WORK / "uploads"
 EXPORTS = WORK / "exports"
 SETTINGS = WORK / "settings"
 KEY_FILE = SETTINGS / "claude_api_key"
+LOGS = WORK / "logs"
 AUTO_DOWNLOAD_MB = 200
 MAX_UNZIPPED_BYTES = 3 * 1024 ** 3
 
@@ -242,6 +243,17 @@ def clear_work() -> None:
     st.session_state["_upl_n"] = st.session_state.get("_upl_n", 0) + 1
 
 
+def log_run(kind: str, name: str, detail: str, seconds: float) -> None:
+    """One line per export in work/logs/exports.log (kept when the server files are cleared)."""
+    try:
+        LOGS.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(LOGS / "exports.log", "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp}\t{kind}\t{name}\t{detail}\t{seconds:.1f}s\n")
+    except OSError:
+        pass
+
+
 def wait_text(label: str, fraction: float, started: float) -> str:
     """'Oxunur: … · 42% · təxminən 12 san qaldı'"""
     text = f"{label} · {fraction * 100:.0f}%"
@@ -325,6 +337,10 @@ if diag_mode == "report":          # the report's numbers as text, then its page
     if st.query_params.get("pages") != "0":
         for figure in rep.render(numbers):
             st.image(rep.page_png(figure))
+    st.stop()
+if diag_mode == "bench":           # timing test of the exports, written to work/logs/bench.log
+    import bench
+    bench.render(model, table, display_name, months, WORK, report_modules)
     st.stop()
 if diag_mode:
     import diag
@@ -427,6 +443,8 @@ with left:
             st.error(str(exc) if known else f"Hesabat alınmadı: {type(exc).__name__}: {exc}")
         else:
             bar.empty()
+            log_run("PDF", display_name, f"son ay {end}, {len(figures)} səhifə, "
+                    + ("Opus şərhi ilə" if note is not None else "şərhsiz"), time.monotonic() - started)
             st.session_state["pdf"] = {"path": str(target), "pages": len(figures), "ai": ai_msg,
                                        "with_ai": note is not None,
                                        "seconds": time.monotonic() - started}
@@ -457,6 +475,8 @@ with left:
                 "years": list(sel_years),
             }
             rpath = Path(result.path)
+            log_run("CSV", display_name, f"{len(sel_cols)} sütun, illər {','.join(str(y) for y in sel_years)}, "
+                    f"{result.rows_written:,} sətir, {rpath.stat().st_size / 1e6:.1f} MB", time.monotonic() - started)
             if rpath.stat().st_size / 1e6 <= AUTO_DOWNLOAD_MB:
                 st.session_state["download"] = (str(rpath), rpath.stat().st_mtime, rpath.read_bytes())
             bar.empty()
@@ -501,3 +521,7 @@ with right:
     with st.popover("Server"):
         st.caption("Yüklənmiş hesabatlar və hazırlanmış CSV-lər serverdə saxlanılır.")
         st.button("Serverdəki faylları sil", on_click=clear_work)
+        log_parts = [p.read_text(encoding="utf-8") for p in (LOGS / "exports.log", LOGS / "bench.log") if p.exists()]
+        if log_parts:
+            st.download_button("Log faylını endir", data="\n".join(log_parts).encode("utf-8"),
+                               file_name="msr-log.txt", mime="text/plain", on_click="ignore")
