@@ -8,6 +8,7 @@ import hashlib
 import os
 import re
 import time
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -68,18 +69,22 @@ def step(number: int, title: str, note: str = "") -> None:
 # --------------------------------------------------------------------------
 def _store(stream, display_name: str) -> Path:
     """Write a readable binary stream to uploads/<content hash>.xlsx and remember its name."""
-    tmp = UPLOADS / f"incoming-{os.getpid()}.part"
+    tmp = UPLOADS / f"incoming-{uuid.uuid4().hex}.part"     # one per upload: two people can upload at once
     digest = hashlib.sha256()
     written = 0
     too_big = False
-    with open(tmp, "wb") as fh:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            written += len(block)
-            if written > MAX_UNZIPPED_BYTES:
-                too_big = True
-                break
-            digest.update(block)
-            fh.write(block)
+    try:
+        with open(tmp, "wb") as fh:
+            for block in iter(lambda: stream.read(1 << 20), b""):
+                written += len(block)
+                if written > MAX_UNZIPPED_BYTES:
+                    too_big = True
+                    break
+                digest.update(block)
+                fh.write(block)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     if too_big:
         tmp.unlink(missing_ok=True)
         raise ValueError("Fayl çox böyükdür.")
@@ -127,7 +132,8 @@ def stored_files() -> dict:
         try:
             name_file = p.with_suffix(".name")
             name = name_file.read_text(encoding="utf-8").strip() if name_file.exists() else p.name
-            found.append((p.stat().st_mtime, name, p))
+            # the .name file is rewritten on every upload, so it tells which content was uploaded last
+            found.append(((name_file if name_file.exists() else p).stat().st_mtime, name, p))
         except OSError:
             continue
     out = {}
@@ -235,6 +241,8 @@ def clear_work() -> None:
     for folder in (UPLOADS, EXPORTS):
         for item in folder.glob("*"):
             try:
+                if item.suffix == ".part" and time.time() - item.stat().st_mtime < 3600:
+                    continue                      # someone's upload or export is being written right now
                 item.unlink()
             except OSError:
                 pass
@@ -296,7 +304,10 @@ with left:
     if upload is not None:
         try:
             source_path, display_name = save_upload(upload)
-        except (ValueError, zipfile.BadZipFile) as exc:
+        except RuntimeError:
+            st.error("Zip parolla qorunur. Parolsuz zip və ya xlsx yükləyin.")
+            st.stop()
+        except (ValueError, zipfile.BadZipFile, NotImplementedError, OSError) as exc:
             st.error(f"Fayl açılmadı: {exc}")
             st.stop()
     elif stored:
@@ -405,7 +416,8 @@ with left:
         st.caption("Şərh hər hesabat üçün API balansından təxminən $0.15–0.30 xərcləyir. "
                    "Yalnız quş qoyanda əlavə olunur; hər yeni faylda yenidən sönülü gəlir.")
         if has_key:
-            st.caption("Şərh üçün yalnız hesablanmış rəqəmlər göndərilir.")
+            st.caption("Şərh üçün Anthropic-ə hesabatın rəqəmləri gedir: şəbəkə və SKU adları, pay, həcm, qiymət. "
+                       "Xam satış sətirləri getmir.")
         else:
             st.caption("Şərh hələ qoşulmayıb.")
     if not ready:
@@ -434,9 +446,14 @@ with left:
                     ai_msg = str(exc) if isinstance(exc, ai_mod.AiError) else type(exc).__name__
             on_pdf(0.86, "Səhifələr çəkilir")
             figures = rep.render(numbers, note)
-            target = EXPORTS / f"Bazar_Payi_{slug}_{end.replace('-', '_')}.pdf"
+            pdf_name = f"Bazar_Payi_{slug}_{end.replace('-', '_')}.pdf"
+            target = EXPORTS / f"{pdf_name}.{uuid.uuid4().hex[:8]}.part"
             on_pdf(0.94, "PDF yazılır")
-            rep.save_pdf(figures, target)
+            try:
+                rep.save_pdf(figures, target)
+                pdf_bytes = target.read_bytes()       # kept in this session only, not shared on disk
+            finally:
+                target.unlink(missing_ok=True)
         except Exception as exc:
             bar.empty()
             known = type(exc).__name__ == "ReportError"
@@ -445,13 +462,22 @@ with left:
             bar.empty()
             log_run("PDF", display_name, f"son ay {end}, {len(figures)} səhifə, "
                     + ("Opus şərhi ilə" if note is not None else "şərhsiz"), time.monotonic() - started)
-            st.session_state["pdf"] = {"path": str(target), "pages": len(figures), "ai": ai_msg,
+            st.session_state["pdf"] = {"name": pdf_name, "data": pdf_bytes, "pages": len(figures), "ai": ai_msg,
                                        "with_ai": note is not None,
                                        "seconds": time.monotonic() - started}
     if run:
-        st.session_state.pop("result", None)
+        old = st.session_state.pop("result", None)
+        if old:
+            Path(old["path"]).unlink(missing_ok=True)
         st.session_state.pop("download", None)
-        target = EXPORTS / f"{out_stem}.zip"
+        # each run writes its own file, so two people exporting the same month never share one
+        target = EXPORTS / f"{out_stem}.{uuid.uuid4().hex[:8]}.zip"
+        for stale in EXPORTS.glob("*.zip"):           # results nobody cleared: gone after a day
+            try:
+                if time.time() - stale.stat().st_mtime > 86400:
+                    stale.unlink()
+            except OSError:
+                pass
         started = time.monotonic()
         bar = st.progress(0.0, text="Başlayır · 0%")
 
@@ -470,7 +496,7 @@ with left:
         else:
             bar.progress(1.0, text="Endirmə hazırlanır · 100%")
             st.session_state["result"] = {
-                "path": result.path, "rows": result.rows_written,
+                "path": result.path, "name": f"{out_stem}.zip", "rows": result.rows_written,
                 "vol": result.sums["Vol"], "val": result.sums["Val"], "seconds": result.seconds,
                 "years": list(sel_years),
             }
@@ -486,7 +512,7 @@ with left:
         rpath = Path(res["path"])
         size_mb = rpath.stat().st_size / 1e6
         with st.container(border=True):
-            st.markdown(f"**{rpath.name}** hazırdır · {size_mb:.1f} MB · {res['seconds']:.0f} san")
+            st.markdown(f"**{res.get('name', rpath.name)}** hazırdır · {size_mb:.1f} MB · {res['seconds']:.0f} san")
             c1, c2, c3 = st.columns(3)
             c1.metric("Sətir", f"{res['rows']:,}")
             c2.metric("Cəmi Vol", f"{res['vol']:,.0f}")
@@ -494,7 +520,7 @@ with left:
             loaded = st.session_state.get("download")
             b1, b2 = st.columns([1, 1])
             if loaded and loaded[0] == str(rpath):
-                b1.download_button("Endir", data=loaded[2], file_name=rpath.name, mime="application/zip",
+                b1.download_button("Endir", data=loaded[2], file_name=res.get("name", rpath.name), mime="application/zip",
                                    type="primary", on_click="ignore")
             else:
                 st.warning(f"Fayl böyükdür ({size_mb:.0f} MB); illəri və ya sütunları azaldın.")
@@ -507,14 +533,13 @@ with left:
                     st.caption(f"Göstərilə bilmədi: {exc}")
 
     pdf = st.session_state.get("pdf")
-    if pdf and Path(pdf["path"]).exists():
-        ppath = Path(pdf["path"])
+    if pdf and pdf.get("data"):
         with st.container(border=True):
             paid = " · Opus şərhi ilə (ödənişli)" if pdf.get("with_ai") else " · şərhsiz, pulsuz"
-            st.markdown(f"**{ppath.name}** hazırdır · {pdf['pages']} səhifə · {pdf['seconds']:.0f} san{paid}")
+            st.markdown(f"**{pdf['name']}** hazırdır · {pdf['pages']} səhifə · {pdf['seconds']:.0f} san{paid}")
             if pdf.get("ai"):
                 st.caption(f"Şərh səhifəsi əlavə olunmadı: {pdf['ai']}")
-            st.download_button("PDF endir", data=ppath.read_bytes(), file_name=ppath.name, mime="application/pdf",
+            st.download_button("PDF endir", data=pdf["data"], file_name=pdf["name"], mime="application/pdf",
                                type="primary", on_click="ignore")
 
 with right:

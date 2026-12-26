@@ -85,6 +85,7 @@ def load_cube(model: "engine.Model", table: str, end: str,
     cur = _period_months(end)
     prev = [str(pd.Period(m, "M") - 12) for m in cur]
     keep = set(cur) | set(prev)
+    keep_int = {int(m[:4]) * 100 + int(m[5:7]): m for m in keep}
     keys = ["m"] + list(dims)
 
     load_cols = list(dict.fromkeys([date_col, vol_col, val_col] + [c for c in dims.values() if c]))
@@ -95,19 +96,23 @@ def load_cube(model: "engine.Model", table: str, end: str,
                                  strings_as_categorical=False)
     for chunk in chunks:
         rows_read += len(chunk)
-        month = engine._as_datetime(chunk[date_col]).dt.strftime("%Y-%m")
-        ok = month.isin(keep)
+        stamp = engine._as_datetime(chunk[date_col])
+        ym = stamp.dt.year * 100 + stamp.dt.month           # 202607; empty dates give NaN and drop out
+        ok = ym.isin(list(keep_int))
         if bool(ok.any()):
             part = chunk[ok]
-            work = pd.DataFrame({"m": month[ok].astype(object)}, index=part.index)
+            work = pd.DataFrame({"m": ym[ok].astype("int64").map(keep_int).astype(object)}, index=part.index)
             for key, col in dims.items():
-                if col:
-                    text = engine.as_str(part[col], model.dtype(table, col))
-                    work[key] = text.fillna("").str.strip().astype(object)
-                else:
-                    work[key] = ""
-                if key in ("channel", "retailer", "subcat"):
-                    work[key] = work[key].replace("", "(boş)")
+                blank = "(boş)" if key in ("channel", "retailer", "subcat") else ""
+                if not col:
+                    work[key] = blank
+                    continue
+                # clean each distinct value once, then spread it over the rows
+                codes, uniq = pd.factorize(part[col], use_na_sentinel=True)
+                text = engine.as_str(pd.Series(uniq, dtype=part[col].dtype), model.dtype(table, col))
+                text = np.append(text.fillna("").str.strip().astype(object).to_numpy(dtype=object), "")
+                text[text == ""] = blank
+                work[key] = text[codes]
             work["vol"] = pd.to_numeric(part[vol_col], errors="coerce").fillna(0.0).astype("float64")
             work["val"] = pd.to_numeric(part[val_col], errors="coerce").fillna(0.0).astype("float64")
             # volume of the rows that have a value, so prices are not diluted by rows without one

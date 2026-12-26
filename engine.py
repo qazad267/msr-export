@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 from pandas.api import types as pdt
 from pbixray import PBIXRay
@@ -596,6 +597,7 @@ STANDARD_COLUMNS = [
     "weight", "Wg group", "firm", "firm2", "brand", "SKU",
     "channel", "region", "sales_directory", "retailer2", "coverage/rest",
 ]
+VOL, VAL = "__vol", "__val"        # working names of the two sums, so a column called Vol or Val cannot clash
 HIDDEN_COLUMNS = {"__xl_rownumber", "rownumber", "line_id", "source.name", "kg", "salesval",
                   "date", "date (year)", "date (quarter)", "date (month index)", "date (month)"}
 
@@ -666,7 +668,8 @@ def _fmt_date(s: pd.Series) -> pd.Series:
 def export_dax_style(model: "Model", table: str, columns: List[str], years: List[int],
                      filters: Optional[Dict[str, List[str]]], out_path, inner_name: str = "export.csv",
                      zipped: bool = True,
-                     progress: Optional[Callable[[float, str], None]] = None) -> ExportResult:
+                     progress: Optional[Callable[[float, str], None]] = None,
+                     fast: bool = True) -> ExportResult:
     """Group the sales table by `columns` + date, sum kg -> Vol and salesval -> Val,
     drop rows with no sales, and write it the way DAX Studio writes a CSV.
 
@@ -706,7 +709,7 @@ def export_dax_style(model: "Model", table: str, columns: List[str], years: List
     def aggregate(frames: List[pd.DataFrame]) -> pd.DataFrame:
         df = pd.concat(frames, ignore_index=True)
         # min_count=1: a group whose values are all empty stays empty (BLANK in DAX)
-        return df.groupby(keys, dropna=False, sort=False, observed=True)[["Vol", "Val"]].sum(min_count=1).reset_index()
+        return df.groupby(keys, dropna=False, sort=False, observed=True)[[VOL, VAL]].sum(min_count=1).reset_index()
 
     chunks = model.px.iter_table(table, columns=load_cols, chunk_size=CHUNK_ROWS, strings_as_categorical=False)
     for chunk in chunks:
@@ -721,8 +724,8 @@ def export_dax_style(model: "Model", table: str, columns: List[str], years: List
             for c in columns:
                 work[c] = _coerce(chunk[c], model.dtype(table, c))
             work[date_col] = dates[keep]
-            work["Vol"] = pd.to_numeric(chunk[vol_col], errors="coerce").astype("float64")
-            work["Val"] = pd.to_numeric(chunk[val_col], errors="coerce").astype("float64")
+            work[VOL] = pd.to_numeric(chunk[vol_col], errors="coerce").astype("float64")
+            work[VAL] = pd.to_numeric(chunk[val_col], errors="coerce").astype("float64")
             part = aggregate([work])
             partials.append(part)
             partial_rows += len(part)
@@ -737,19 +740,48 @@ def export_dax_style(model: "Model", table: str, columns: List[str], years: List
     tell(0.37, "Qruplaşdırılır")
     if partials:
         final = aggregate(partials)
-        final = final[final["Vol"].notna() | final["Val"].notna()]
+        final = final[final[VOL].notna() | final[VAL].notna()]
         try:
             final = final.sort_values(keys, kind="stable", na_position="last")
         except Exception:
             pass
         final = final.reset_index(drop=True)
     else:
-        final = pd.DataFrame(columns=keys + ["Vol", "Val"])
+        final = pd.DataFrame(columns=keys + [VOL, VAL])
 
     n_out = int(len(final))
     tell(0.42, f"CSV yazılır: 0 / {n_out:,} sətir")
-    header = ",".join(columns + ["Date", "Vol", "Val"])
+
+    def head(name: str) -> str:
+        if any(ch in name for ch in ',"\r\n'):
+            return '"' + name.replace('"', '""') + '"'
+        return name
+
+    header = ",".join([head(c) for c in columns] + ["Date", "Vol", "Val"])
     numeric_cols = {c for c in columns if model.dtype(table, c) in NUMERIC_TYPES}
+
+    # A column has few distinct values compared with its rows, so each distinct value is
+    # turned into text once and the rows only look it up: (codes per row, text per code).
+    # The text comes from the same _fmt_* functions, so the file is the same as before.
+    lookups: Dict[str, Optional[Tuple[np.ndarray, np.ndarray]]] = {}
+    if fast and n_out:
+        for c in columns + [date_col]:
+            col = final[c]
+            lookups[c] = None
+            if c == date_col:
+                codes, uniq = pd.factorize(col, use_na_sentinel=True)
+                texts = np.append(_fmt_date(pd.Series(uniq)).to_numpy(dtype=object), "")
+            elif c in numeric_cols:
+                codes, uniq = pd.factorize(col, use_na_sentinel=True)
+                texts = np.append(_fmt_number(pd.Series(uniq)).to_numpy(dtype=object), "")
+            elif pdt.is_object_dtype(col):
+                codes, uniq = pd.factorize(col, use_na_sentinel=True)
+                if not all(isinstance(v, str) for v in uniq):
+                    continue                              # mixed values: keep the row-by-row path
+                texts = np.append(_fmt_text(pd.Series(uniq, dtype=object)).to_numpy(dtype=object), '""')
+            else:
+                continue
+            lookups[c] = (codes, texts)                   # code -1 (empty) reads the last slot
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -759,20 +791,34 @@ def export_dax_style(model: "Model", table: str, columns: List[str], years: List
         step = 50_000
         for start in range(0, n_out, step):
             piece = final.iloc[start:start + step]
-            parts: List[pd.Series] = []
-            for c in columns:
-                parts.append(_fmt_number(piece[c]) if c in numeric_cols else _fmt_text(piece[c]))
-            parts.append(_fmt_date(piece[date_col]))
-            parts.append(_fmt_number(piece["Vol"]))
-            parts.append(_fmt_number(piece["Val"]))
-            lines = parts[0].str.cat(parts[1:], sep=",")
-            fh.write("\r\n".join(lines.tolist()) + "\r\n")
+            if fast:
+                fields: List[list] = []
+                for c in columns + [date_col]:
+                    found = lookups.get(c)
+                    if found is not None:
+                        fields.append(found[1][found[0][start:start + step]].tolist())
+                    elif c == date_col:
+                        fields.append(_fmt_date(piece[c]).tolist())
+                    else:
+                        fields.append((_fmt_number(piece[c]) if c in numeric_cols else _fmt_text(piece[c])).tolist())
+                fields.append(_fmt_number(piece[VOL]).tolist())
+                fields.append(_fmt_number(piece[VAL]).tolist())
+                fh.write("\r\n".join(map(",".join, zip(*fields))) + "\r\n")
+            else:                                         # the original path, kept for comparison
+                parts: List[pd.Series] = []
+                for c in columns:
+                    parts.append(_fmt_number(piece[c]) if c in numeric_cols else _fmt_text(piece[c]))
+                parts.append(_fmt_date(piece[date_col]))
+                parts.append(_fmt_number(piece[VOL]))
+                parts.append(_fmt_number(piece[VAL]))
+                lines = parts[0].str.cat(parts[1:], sep=",")
+                fh.write("\r\n".join(lines.tolist()) + "\r\n")
             done = min(start + step, n_out)
             tell(0.42 + 0.57 * done / n_out, f"CSV yazılır: {done:,} / {n_out:,} sətir")
     tell(1.0, "Hazırdır")
 
-    sums = {"Vol": float(final["Vol"].sum()) if len(final) else 0.0,
-            "Val": float(final["Val"].sum()) if len(final) else 0.0}
+    sums = {"Vol": float(final[VOL].sum()) if len(final) else 0.0,
+            "Val": float(final[VAL].sum()) if len(final) else 0.0}
     return ExportResult(path=str(out_path), rows_read=rows_read, rows_written=int(len(final)),
                         sums=sums, warnings=[], seconds=time.perf_counter() - t0)
 
