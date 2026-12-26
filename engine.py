@@ -666,10 +666,19 @@ def _fmt_date(s: pd.Series) -> pd.Series:
 def export_dax_style(model: "Model", table: str, columns: List[str], years: List[int],
                      filters: Optional[Dict[str, List[str]]], out_path, inner_name: str = "export.csv",
                      zipped: bool = True,
-                     progress: Optional[Callable[[int, Optional[int]], None]] = None) -> ExportResult:
+                     progress: Optional[Callable[[float, str], None]] = None) -> ExportResult:
     """Group the sales table by `columns` + date, sum kg -> Vol and salesval -> Val,
-    drop rows with no sales, and write it the way DAX Studio writes a CSV."""
+    drop rows with no sales, and write it the way DAX Studio writes a CSV.
+
+    progress(fraction 0..1, label) is called through all phases: read, group, write.
+    """
     t0 = time.perf_counter()
+
+    def tell(fraction: float, label: str) -> None:
+        if progress:
+            progress(max(0.0, min(1.0, fraction)), label)
+
+    tell(0.01, "Fayl açılır")
     names = _ci(model, table)
     for need in ("kg", "salesval", "date"):
         if need not in names:
@@ -720,9 +729,12 @@ def export_dax_style(model: "Model", table: str, columns: List[str], years: List
             if partial_rows > REAGG_ROWS:
                 merged = aggregate(partials)
                 partials, partial_rows = [merged], len(merged)
-        if progress:
-            progress(rows_read, total)
+        if total:
+            tell(0.02 + 0.73 * min(rows_read / total, 1.0), f"Oxunur: {rows_read:,} / {total:,} sətir")
+        else:
+            tell(0.4, f"Oxunur: {rows_read:,} sətir")
 
+    tell(0.78, "Qruplaşdırılır")
     if partials:
         final = aggregate(partials)
         final = final[final["Vol"].notna() | final["Val"].notna()]
@@ -734,6 +746,7 @@ def export_dax_style(model: "Model", table: str, columns: List[str], years: List
     else:
         final = pd.DataFrame(columns=keys + ["Vol", "Val"])
 
+    tell(0.84, f"CSV hazırlanır: {len(final):,} sətir")
     header = ",".join(columns + ["Date", "Vol", "Val"])
     parts: List[pd.Series] = []
     for c in columns:
@@ -749,9 +762,13 @@ def export_dax_style(model: "Model", table: str, columns: List[str], years: List
         fh.write(header + "\r\n")
         if len(final):
             lines = parts[0].str.cat(parts[1:], sep=",")
-            step = 200_000
+            tell(0.9, "Fayla yazılır")
+            step = 100_000
             for start in range(0, len(lines), step):
                 fh.write("\r\n".join(lines.iloc[start:start + step].tolist()) + "\r\n")
+                done = min(start + step, len(lines))
+                tell(0.9 + 0.09 * done / len(lines), f"Fayla yazılır: {done:,} / {len(lines):,} sətir")
+    tell(1.0, "Hazırdır")
 
     sums = {"Vol": float(final["Vol"].sum()) if len(final) else 0.0,
             "Val": float(final["Val"].sum()) if len(final) else 0.0}

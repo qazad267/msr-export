@@ -1,4 +1,4 @@
-"""Market Share Report -> CSV. One simple screen over engine.py.
+"""Market Share Report -> CSV. One compact screen over engine.py.
 
 Run:  python -m streamlit run app.py
 """
@@ -7,11 +7,10 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import shutil
+import time
 import zipfile
 from pathlib import Path
 
-import pandas as pd
 import streamlit as st
 
 import engine
@@ -21,31 +20,34 @@ BASE = Path(__file__).resolve().parent
 WORK = BASE / "work"
 UPLOADS = WORK / "uploads"
 EXPORTS = WORK / "exports"
-MAX_FILTER_OPTIONS = 3000
 AUTO_DOWNLOAD_MB = 200
 MAX_UNZIPPED_BYTES = 3 * 1024 ** 3
 
 for folder in (UPLOADS, EXPORTS):
     folder.mkdir(parents=True, exist_ok=True)
 
-st.set_page_config(page_title="Market Share → CSV", layout="centered")
+st.set_page_config(page_title="Market Share → CSV", layout="wide")
 
-# Light, quiet look: paper background, one deep green for actions, numbers in tabular figures.
+# Light, quiet look, sized so a laptop screen shows everything without scrolling.
 st.markdown(
     """
 <style>
-  .block-container { max-width: 820px; padding-top: 2.6rem; padding-bottom: 4rem; }
-  h1 { font-size: 2.1rem !important; font-weight: 650 !important; letter-spacing: -0.02em; margin-bottom: .1rem !important; }
-  .msr-lede { color: #55645f; font-size: 1.02rem; margin: 0 0 1.6rem 0; }
-  .msr-step { display: flex; align-items: baseline; gap: .6rem; margin: 1.7rem 0 .5rem 0; }
-  .msr-step b { display: inline-block; min-width: 1.7rem; height: 1.7rem; line-height: 1.7rem; text-align: center;
-                border-radius: 50%; background: #1e6b52; color: #fff; font-size: .9rem; font-weight: 600; }
-  .msr-step span { font-size: 1.18rem; font-weight: 620; color: #1c2826; }
-  .msr-step small { color: #6b7a74; font-size: .9rem; }
-  div[data-testid="stCheckbox"] label p { font-size: .95rem; }
-  div[data-testid="stMetricValue"] { font-variant-numeric: tabular-nums; font-weight: 640; }
-  div[data-testid="stFileUploaderDropzone"] { border: 1.5px dashed #b9c8bf; background: #f3f7f2; }
-  .stButton > button[kind="primary"], .stDownloadButton > button { font-weight: 620; padding: .55rem 1.3rem; }
+  .block-container { max-width: 1180px; padding-top: 1.1rem; padding-bottom: 1rem; }
+  header[data-testid="stHeader"] { height: 0; min-height: 0; background: transparent; }
+  h1 { font-size: 1.55rem !important; font-weight: 650 !important; letter-spacing: -0.02em;
+       padding: 0 !important; margin: 0 0 .5rem 0 !important; }
+  .msr-step { display: flex; align-items: baseline; gap: .55rem; margin: .55rem 0 .3rem 0; }
+  .msr-step b { display: inline-block; min-width: 1.5rem; height: 1.5rem; line-height: 1.5rem; text-align: center;
+                border-radius: 50%; background: #1e6b52; color: #fff; font-size: .82rem; font-weight: 600; }
+  .msr-step span { font-size: 1.05rem; font-weight: 620; color: #1c2826; }
+  .msr-step small { color: #6b7a74; font-size: .85rem; }
+  div[data-testid="stVerticalBlock"] { gap: .55rem; }
+  div[data-testid="stCheckbox"] { min-height: 1.6rem; }
+  div[data-testid="stCheckbox"] label p { font-size: .93rem; }
+  div[data-testid="stMetricValue"] { font-variant-numeric: tabular-nums; font-weight: 640; font-size: 1.45rem; }
+  div[data-testid="stMetricLabel"] p { font-size: .8rem; }
+  div[data-testid="stFileUploaderDropzone"] { border: 1.5px dashed #b9c8bf; background: #f3f7f2; padding: .55rem .8rem; min-height: 0; }
+  .stButton > button[kind="primary"], .stDownloadButton > button { font-weight: 620; padding: .5rem 1.3rem; }
 </style>
 """,
     unsafe_allow_html=True,
@@ -65,15 +67,18 @@ def _store(stream, display_name: str) -> Path:
     tmp = UPLOADS / f"incoming-{os.getpid()}.part"
     digest = hashlib.sha256()
     written = 0
+    too_big = False
     with open(tmp, "wb") as fh:
         for block in iter(lambda: stream.read(1 << 20), b""):
             written += len(block)
             if written > MAX_UNZIPPED_BYTES:
-                fh.close()
-                tmp.unlink(missing_ok=True)
-                raise ValueError("Fayl çox böyükdür.")
+                too_big = True
+                break
             digest.update(block)
             fh.write(block)
+    if too_big:
+        tmp.unlink(missing_ok=True)
+        raise ValueError("Fayl çox böyükdür.")
     dest = UPLOADS / f"{digest.hexdigest()[:24]}.xlsx"
     if dest.exists():
         tmp.unlink(missing_ok=True)
@@ -151,11 +156,6 @@ def get_years(path: str, mtime: float, size: int, table: str) -> list:
     return engine.available_years(get_model(path, mtime, size), table)
 
 
-@st.cache_data(max_entries=200, show_spinner="Dəyərlər oxunur…")
-def get_values(path: str, mtime: float, size: int, table: str, column: str) -> list:
-    return get_model(path, mtime, size).distinct_values(table, column)
-
-
 def keep_valid(key: str, options: list) -> None:
     allowed = set(options)
     if key in st.session_state:
@@ -183,29 +183,43 @@ def clear_work() -> None:
     st.session_state["_upl_n"] = st.session_state.get("_upl_n", 0) + 1
 
 
+def wait_text(label: str, fraction: float, started: float) -> str:
+    """'Oxunur: … · 42% · təxminən 12 san qaldı'"""
+    text = f"{label} · {fraction * 100:.0f}%"
+    elapsed = time.monotonic() - started
+    if 0.05 <= fraction < 1.0 and elapsed >= 1.0:
+        left = elapsed * (1.0 - fraction) / fraction
+        text += f" · təxminən {left / 60:.0f} dəq qaldı" if left >= 90 else f" · təxminən {max(left, 1):.0f} san qaldı"
+    return text
+
+
 # --------------------------------------------------------------------------
-# 1. file
+# layout: left = file, years, run, result; right = columns
 # --------------------------------------------------------------------------
 st.title("Market Share → CSV")
-st.markdown('<p class="msr-lede">Aylıq hesabat faylından analiz üçün hazır CSV.</p>', unsafe_allow_html=True)
+left, right = st.columns([5, 7], gap="large")
 
-step(1, "Hesabat faylı", "xlsx və ya zip")
-upload = st.file_uploader("Hesabat faylı", type=["xlsx", "zip"], label_visibility="collapsed",
-                          key=f"upload_{st.session_state.get('_upl_n', 0)}")
-stored = stored_files()
-source_path, display_name = None, ""
-if upload is not None:
-    try:
-        source_path, display_name = save_upload(upload)
-    except (ValueError, zipfile.BadZipFile) as exc:
-        st.error(f"Fayl açılmadı: {exc}")
-        st.stop()
-elif stored:
-    pick = st.selectbox("və ya əvvəl yüklənmiş fayl", ["—"] + list(stored), key="stored_pick")
-    if pick != "—":
-        source_path, display_name = stored[pick], pick
+with left:
+    step(1, "Hesabat faylı", "xlsx və ya zip")
+    upload = st.file_uploader("Hesabat faylı", type=["xlsx", "zip"], label_visibility="collapsed",
+                              key=f"upload_{st.session_state.get('_upl_n', 0)}")
+    stored = stored_files()
+    source_path, display_name = None, ""
+    if upload is not None:
+        try:
+            source_path, display_name = save_upload(upload)
+        except (ValueError, zipfile.BadZipFile) as exc:
+            st.error(f"Fayl açılmadı: {exc}")
+            st.stop()
+    elif stored:
+        pick = st.selectbox("Əvvəl yüklənmiş fayl", ["Əvvəl yüklənmiş fayl seçin"] + list(stored),
+                            key="stored_pick", label_visibility="collapsed")
+        if pick in stored:
+            source_path, display_name = stored[pick], pick
 
 if source_path is None or not Path(source_path).exists():
+    with right:
+        st.info("Başlamaq üçün soldan hesabat faylını yükləyin.")
     st.stop()
 
 stat = Path(source_path).stat()
@@ -228,17 +242,12 @@ all_cols = standard + extra
 # a different file -> start from the defaults again
 if st.session_state.get("_file") != str(source_path):
     for key in list(st.session_state):
-        if key in ("years", "filter_cols", "result", "download") or str(key).startswith(("fv::", "col::")):
+        if key in ("years", "result", "download") or str(key).startswith("col::"):
             st.session_state.pop(key, None)
     st.session_state["_file"] = str(source_path)
 for name in all_cols:
     st.session_state.setdefault("col::" + name, name in standard)
 
-st.caption(f"{display_name} · {stat.st_size / 1e6:.0f} MB · {model.row_count(table) or 0:,} sətir")
-
-# --------------------------------------------------------------------------
-# 2. years
-# --------------------------------------------------------------------------
 years = get_years(*file_key, table)
 if not years:
     st.error("Faylda tarix tapılmadı.")
@@ -246,106 +255,90 @@ if not years:
 if "years" not in st.session_state:
     st.session_state["years"] = years[-2:]           # last two years, as in the manual export
 keep_valid("years", years)
-step(2, "İllər")
-sel_years = st.pills("İllər", years, selection_mode="multi", key="years", label_visibility="collapsed") or []
 
-# --------------------------------------------------------------------------
-# 3. columns: tick boxes, the manual export's list ticked by default
-# --------------------------------------------------------------------------
-step(3, "Fayla düşəcək sütunlar", "quşu qoyun və ya götürün")
-grid = st.columns(4)
-for n, name in enumerate(standard):
-    grid[n % 4].checkbox(name, key="col::" + name)
-if extra:
-    with st.expander(f"Əlavə sütunlar ({len(extra)})"):
-        egrid = st.columns(4)
-        for n, name in enumerate(extra):
-            egrid[n % 4].checkbox(name, key="col::" + name)
-st.button("Standart siyahıya qayıt", on_click=set_columns, args=(all_cols, standard), type="tertiary")
+with right:
+    step(3, "Fayla düşəcək sütunlar", "quşu qoyun və ya götürün")
+    grid = st.columns(3)
+    for n, name in enumerate(standard):
+        grid[n % 3].checkbox(name, key="col::" + name)
+    tools = st.columns([3, 3, 4])
+    if extra:
+        with tools[0].popover(f"Əlavə sütunlar ({len(extra)})"):
+            egrid = st.columns(2)
+            for n, name in enumerate(extra):
+                egrid[n % 2].checkbox(name, key="col::" + name)
+    tools[1].button("Standart siyahıya qayıt", on_click=set_columns, args=(all_cols, standard), type="tertiary")
+    st.caption("Tarix, Vol (kq) və Val (məbləğ) həmişə əlavə olunur. Satışı olmayan sətirlər yazılmır.")
+
 sel_cols = [name for name in all_cols if st.session_state.get("col::" + name)]
-st.caption("Tarix, Vol (kq) və Val (məbləğ) həmişə əlavə olunur. Satışı olmayan sətirlər yazılmır.")
 
-# --------------------------------------------------------------------------
-# optional filter
-# --------------------------------------------------------------------------
-filters = {}
-with st.expander("Filtr: yalnız bəzi subcat, brend və s. (istəyə bağlı)"):
-    keep_valid("filter_cols", all_cols)
-    filter_cols = st.multiselect("Hansı sütun üzrə", all_cols, key="filter_cols")
-    for col in filter_cols:
-        values = get_values(*file_key, table, col)
-        if len(values) > MAX_FILTER_OPTIONS:
-            st.warning(f"{col}: {len(values):,} fərqli dəyər var, filtr üçün çoxdur.")
-            continue
-        keep_valid("fv::" + col, values)
-        picked = st.multiselect(f"{col}", values, key="fv::" + col)
-        if picked:
-            filters[col] = picked
+with left:
+    st.caption(f"{display_name} · {stat.st_size / 1e6:.0f} MB · {model.row_count(table) or 0:,} sətir")
+    step(2, "İllər")
+    sel_years = st.pills("İllər", years, selection_mode="multi", key="years", label_visibility="collapsed") or []
 
-# --------------------------------------------------------------------------
-# run
-# --------------------------------------------------------------------------
-out_stem = short_name(display_name)
-ready = bool(sel_years) and bool(sel_cols)
-st.write("")
-if st.button("CSV hazırla", type="primary", disabled=not ready):
-    st.session_state.pop("result", None)
-    st.session_state.pop("download", None)
-    target = EXPORTS / f"{out_stem}.zip"
-    bar = st.progress(0.0, text="Başlayır…")
+    out_stem = short_name(display_name)
+    ready = bool(sel_years) and bool(sel_cols)
+    run = st.button("CSV hazırla", type="primary", disabled=not ready)
+    if not ready:
+        st.caption("Ən azı bir il və bir sütun seçin.")
+    if run:
+        st.session_state.pop("result", None)
+        st.session_state.pop("download", None)
+        target = EXPORTS / f"{out_stem}.zip"
+        started = time.monotonic()
+        bar = st.progress(0.0, text="Başlayır · 0%")
 
-    def on_progress(done: int, total) -> None:
-        bar.progress(min(done / total, 1.0) if total else 0.0, text=f"{done:,} sətir oxundu")
+        def on_progress(fraction: float, label: str) -> None:
+            bar.progress(fraction, text=wait_text(label, fraction, started))
 
-    try:
-        result = engine.export_dax_style(model, table, sel_cols, sel_years, filters, target,
-                                         inner_name=f"{out_stem}.csv", zipped=True, progress=on_progress)
-    except ExportError as exc:
-        bar.empty()
-        st.error(str(exc))
-    except Exception as exc:
-        bar.empty()
-        st.error(f"Alınmadı: {type(exc).__name__}: {exc}")
-    else:
-        bar.empty()
-        st.session_state["result"] = {
-            "path": result.path, "rows": result.rows_written, "read": result.rows_read,
-            "vol": result.sums["Vol"], "val": result.sums["Val"], "seconds": result.seconds,
-            "years": list(sel_years), "source": display_name,
-        }
-if not ready:
-    st.caption("Ən azı bir il və bir sütun seçin.")
-
-res = st.session_state.get("result")
-if res and Path(res["path"]).exists():
-    rpath = Path(res["path"])
-    size_mb = rpath.stat().st_size / 1e6
-    with st.container(border=True):
-        st.markdown(f"**{rpath.name}** hazırdır")
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Sətir", f"{res['rows']:,}")
-        c2.metric("Cəmi Vol", f"{res['vol']:,.0f}")
-        c3.metric("Cəmi Val", f"{res['val']:,.0f}")
-        st.caption(f"{res['source']} · illər: {', '.join(str(y) for y in res['years'])} · "
-                   f"{size_mb:.1f} MB · {res['seconds']:.0f} san")
-        loaded = st.session_state.get("download")
-        if not (loaded and loaded[0] == str(rpath) and loaded[1] == rpath.stat().st_mtime):
-            if size_mb <= AUTO_DOWNLOAD_MB:
-                st.session_state["download"] = (str(rpath), rpath.stat().st_mtime, rpath.read_bytes())
-                loaded = st.session_state["download"]
-            else:
-                loaded = None
-                st.warning(f"Fayl böyükdür ({size_mb:.0f} MB); illəri və ya sütunları azaldın.")
-        if loaded:
-            st.download_button("Endir", data=loaded[2], file_name=rpath.name, mime="application/zip", type="primary")
-    with st.expander("Faylın ilk sətirləri"):
         try:
-            with zipfile.ZipFile(rpath) as zf, zf.open(zf.namelist()[0]) as member:
-                head = [member.readline().decode("utf-8-sig", "replace").rstrip("\r\n") for _ in range(12)]
-            st.code("\n".join(line for line in head if line), language=None)
+            result = engine.export_dax_style(model, table, sel_cols, sel_years, None, target,
+                                             inner_name=f"{out_stem}.csv", zipped=True, progress=on_progress)
+        except ExportError as exc:
+            bar.empty()
+            st.error(str(exc))
         except Exception as exc:
-            st.caption(f"Göstərilə bilmədi: {exc}")
+            bar.empty()
+            st.error(f"Alınmadı: {type(exc).__name__}: {exc}")
+        else:
+            bar.progress(1.0, text="Endirmə hazırlanır · 100%")
+            st.session_state["result"] = {
+                "path": result.path, "rows": result.rows_written,
+                "vol": result.sums["Vol"], "val": result.sums["Val"], "seconds": result.seconds,
+                "years": list(sel_years),
+            }
+            rpath = Path(result.path)
+            if rpath.stat().st_size / 1e6 <= AUTO_DOWNLOAD_MB:
+                st.session_state["download"] = (str(rpath), rpath.stat().st_mtime, rpath.read_bytes())
+            bar.empty()
 
-with st.expander("Server"):
-    st.caption("Yüklənmiş hesabatlar və hazırlanmış CSV-lər serverdə saxlanılır.")
-    st.button("Serverdəki faylları sil", on_click=clear_work)
+    res = st.session_state.get("result")
+    if res and Path(res["path"]).exists():
+        rpath = Path(res["path"])
+        size_mb = rpath.stat().st_size / 1e6
+        with st.container(border=True):
+            st.markdown(f"**{rpath.name}** hazırdır · {size_mb:.1f} MB · {res['seconds']:.0f} san")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Sətir", f"{res['rows']:,}")
+            c2.metric("Cəmi Vol", f"{res['vol']:,.0f}")
+            c3.metric("Cəmi Val", f"{res['val']:,.0f}")
+            loaded = st.session_state.get("download")
+            b1, b2 = st.columns([1, 1])
+            if loaded and loaded[0] == str(rpath):
+                b1.download_button("Endir", data=loaded[2], file_name=rpath.name, mime="application/zip",
+                                   type="primary", on_click="ignore")
+            else:
+                st.warning(f"Fayl böyükdür ({size_mb:.0f} MB); illəri və ya sütunları azaldın.")
+            with b2.popover("İlk sətirlər"):
+                try:
+                    with zipfile.ZipFile(rpath) as zf, zf.open(zf.namelist()[0]) as member:
+                        head = [member.readline().decode("utf-8-sig", "replace").rstrip("\r\n") for _ in range(8)]
+                    st.code("\n".join(line for line in head if line), language=None)
+                except Exception as exc:
+                    st.caption(f"Göstərilə bilmədi: {exc}")
+
+with right:
+    with st.popover("Server"):
+        st.caption("Yüklənmiş hesabatlar və hazırlanmış CSV-lər serverdə saxlanılır.")
+        st.button("Serverdəki faylları sil", on_click=clear_work)
