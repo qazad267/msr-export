@@ -253,6 +253,23 @@ def wait_text(label: str, fraction: float, started: float) -> str:
 
 
 # --------------------------------------------------------------------------
+# owner's page (?admin=1): the only place where the Claude API key can be set.
+# The key is never shown again and the normal screen has no field for it.
+# --------------------------------------------------------------------------
+if st.query_params.get("admin"):
+    st.title("Claude API açarı")
+    if KEY_FILE.exists():
+        st.success("Açar serverdə saxlanılıb. Təhlükəsizlik üçün göstərilmir.")
+        st.button("Açarı sil", on_click=delete_api_key)
+    else:
+        st.text_input("Claude API açarı", type="password", key="api_key_input", placeholder="sk-ant-…")
+        st.button("Açarı saxla", on_click=save_api_key, type="primary")
+        if st.session_state.get("_key_msg"):
+            st.caption(st.session_state["_key_msg"])
+    st.caption("Açar yalnız «Opus 5.6 şərh səhifəsi» quşu qoyulanda istifadə olunur.")
+    st.stop()
+
+# --------------------------------------------------------------------------
 # layout: left = file, years, run, result; right = columns
 # --------------------------------------------------------------------------
 st.title("Market Share → CSV")
@@ -372,13 +389,9 @@ with left:
         st.caption("Şərh hər hesabat üçün API balansından təxminən $0.15–0.30 xərcləyir. "
                    "Yalnız quş qoyanda əlavə olunur; hər yeni faylda yenidən sönülü gəlir.")
         if has_key:
-            st.caption("Claude API açarı serverdə saxlanılıb. Şərh üçün yalnız hesablanmış rəqəmlər göndərilir.")
-            st.button("Açarı sil", on_click=delete_api_key, type="tertiary")
+            st.caption("Şərh üçün yalnız hesablanmış rəqəmlər göndərilir.")
         else:
-            st.text_input("Claude API açarı", type="password", key="api_key_input", placeholder="sk-ant-…")
-            st.button("Açarı saxla", on_click=save_api_key)
-            if st.session_state.get("_key_msg"):
-                st.caption(st.session_state["_key_msg"])
+            st.caption("Şərh hələ qoşulmayıb.")
     if not ready:
         st.caption("Ən azı bir il və bir sütun seçin.")
     if run_pdf:
