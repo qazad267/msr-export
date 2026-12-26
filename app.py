@@ -20,6 +20,8 @@ BASE = Path(__file__).resolve().parent
 WORK = BASE / "work"
 UPLOADS = WORK / "uploads"
 EXPORTS = WORK / "exports"
+SETTINGS = WORK / "settings"
+KEY_FILE = SETTINGS / "claude_api_key"
 AUTO_DOWNLOAD_MB = 200
 MAX_UNZIPPED_BYTES = 3 * 1024 ** 3
 
@@ -152,9 +154,65 @@ def get_model(path: str, mtime: float, size: int) -> engine.Model:
     return engine.Model(path)
 
 
-@st.cache_data(max_entries=50, show_spinner="İllər oxunur…")
-def get_years(path: str, mtime: float, size: int, table: str) -> list:
-    return engine.available_years(get_model(path, mtime, size), table)
+@st.cache_data(max_entries=50, show_spinner="Aylar oxunur…")
+def get_months(path: str, mtime: float, size: int, table: str) -> list:
+    """Months that have rows, as 'YYYY-MM', oldest first."""
+    mdl = get_model(path, mtime, size)
+    date_col = engine._ci(mdl, table)["date"]
+    dates = engine._as_datetime(mdl._load(table, [date_col])[date_col]).dropna()
+    return sorted(set(dates.dt.strftime("%Y-%m")))
+
+
+@st.cache_resource(show_spinner="Hesabat modulu qurulur (yalnız ilk dəfə, bir dəqiqəyə qədər)…")
+def report_modules():
+    """Imports report.py and ai.py, installing their libraries on first use."""
+    import importlib
+    import importlib.util
+    import subprocess
+    import sys
+
+    need = [("matplotlib", "matplotlib>=3.8"), ("anthropic", "anthropic")]
+    missing = [spec for mod, spec in need if importlib.util.find_spec(mod) is None]
+    if missing:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--no-cache-dir", *missing],
+                       check=True, timeout=900)
+        importlib.invalidate_caches()
+    import ai
+    import report
+    return report, ai
+
+
+def report_title(display_name: str) -> tuple:
+    """(title on the cover, volume unit, file name part)"""
+    low = display_name.lower()
+    for keys, title, unit, slug in ((("kagiz", "kağız"), "KAĞIZ", "vahid", "Kagiz"),
+                                    (("hijyen", "gigiyen"), "HİJYEN", "kq", "Hijyen"),
+                                    (("temizlik", "təmizlik"), "TƏMİZLİK", "kq", "Temizlik")):
+        if any(k in low for k in keys):
+            return title, unit, slug
+    return "BAZAR", "kq", "Bazar"
+
+
+def save_api_key() -> None:
+    """Button callback: keep the Claude API key on the server, never in the page."""
+    value = (st.session_state.get("api_key_input") or "").strip()
+    st.session_state["api_key_input"] = ""
+    if not value.startswith("sk-ant-") or len(value) < 30:
+        st.session_state["_key_msg"] = "Bu, Claude API açarına oxşamır (sk-ant- ilə başlamalıdır)."
+        return
+    SETTINGS.mkdir(parents=True, exist_ok=True)
+    KEY_FILE.write_text(value, encoding="utf-8")
+    try:
+        os.chmod(KEY_FILE, 0o600)
+    except OSError:
+        pass
+    st.session_state["pdf_ai"] = True
+    st.session_state["_key_msg"] = ""
+
+
+def delete_api_key() -> None:
+    KEY_FILE.unlink(missing_ok=True)
+    st.session_state["pdf_ai"] = False
 
 
 def keep_valid(key: str, options: list) -> None:
@@ -179,7 +237,7 @@ def clear_work() -> None:
                 item.unlink()
             except OSError:
                 pass
-    for key in ("_upload", "result", "download", "stored_pick"):
+    for key in ("_upload", "result", "download", "stored_pick", "pdf"):
         st.session_state.pop(key, None)
     st.session_state["_upl_n"] = st.session_state.get("_upl_n", 0) + 1
 
@@ -236,7 +294,22 @@ if table is None:
     st.error("Bu faylda satış cədvəli (kg, salesval və date sütunları olan) tapılmadı.")
     st.stop()
 
-if st.query_params.get("diag"):
+months = get_months(*file_key, table)
+if not months:
+    st.error("Faylda tarix tapılmadı.")
+    st.stop()
+
+diag_mode = st.query_params.get("diag")
+if diag_mode == "report":          # the report's numbers as text, then its pages as pictures
+    rep, _ai = report_modules()
+    cover, unit, _slug = report_title(display_name)
+    numbers = rep.compute(rep.load_cube(model, table, st.query_params.get("end") or months[-1]), cover, unit)
+    st.code(rep.to_text(numbers), language=None)
+    if st.query_params.get("pages") != "0":
+        for figure in rep.render(numbers):
+            st.image(rep.page_png(figure))
+    st.stop()
+if diag_mode:
     import diag
     diag.render(model, table)
     st.stop()
@@ -248,16 +321,13 @@ all_cols = standard + extra
 # a different file -> start from the defaults again
 if st.session_state.get("_file") != str(source_path):
     for key in list(st.session_state):
-        if key in ("years", "result", "download") or str(key).startswith("col::"):
+        if key in ("years", "result", "download", "pdf", "pdf_end") or str(key).startswith("col::"):
             st.session_state.pop(key, None)
     st.session_state["_file"] = str(source_path)
 for name in all_cols:
     st.session_state.setdefault("col::" + name, name in standard)
 
-years = get_years(*file_key, table)
-if not years:
-    st.error("Faylda tarix tapılmadı.")
-    st.stop()
+years = sorted({int(m[:4]) for m in months})
 if "years" not in st.session_state:
     st.session_state["years"] = years[-2:]           # last two years, as in the manual export
 keep_valid("years", years)
@@ -285,9 +355,64 @@ with left:
 
     out_stem = short_name(display_name)
     ready = bool(sel_years) and bool(sel_cols)
-    run = st.button("CSV hazırla", type="primary", disabled=not ready)
+    b_csv, b_pdf, b_set = st.columns([1.1, 1.1, 1])
+    run = b_csv.button("CSV hazırla", type="primary", disabled=not ready)
+    run_pdf = b_pdf.button("PDF hesabat")
+    has_key = KEY_FILE.exists()
+    st.session_state.setdefault("pdf_ai", has_key)
+    if not has_key:
+        st.session_state["pdf_ai"] = False
+    if st.session_state.get("pdf_end") not in months:
+        st.session_state["pdf_end"] = months[-1]
+    with b_set.popover("PDF ayarı"):
+        st.selectbox("Hesabatın son ayı", months[::-1], key="pdf_end")
+        st.caption("Hesabat bu ayla bitən 6 ayı keçən ilin eyni 6 ayı ilə müqayisə edir.")
+        st.checkbox("Sonda Opus 5.6 şərh səhifəsi", key="pdf_ai", disabled=not has_key)
+        if has_key:
+            st.caption("Claude API açarı serverdə saxlanılıb. Şərh üçün yalnız hesablanmış rəqəmlər göndərilir.")
+            st.button("Açarı sil", on_click=delete_api_key, type="tertiary")
+        else:
+            st.text_input("Claude API açarı", type="password", key="api_key_input", placeholder="sk-ant-…")
+            st.button("Açarı saxla", on_click=save_api_key)
+            if st.session_state.get("_key_msg"):
+                st.caption(st.session_state["_key_msg"])
     if not ready:
         st.caption("Ən azı bir il və bir sütun seçin.")
+    if run_pdf:
+        st.session_state.pop("pdf", None)
+        started = time.monotonic()
+        bar = st.progress(0.0, text="Başlayır · 0%")
+
+        def on_pdf(fraction: float, label: str) -> None:
+            bar.progress(fraction, text=wait_text(label, fraction, started))
+
+        try:
+            rep, ai_mod = report_modules()
+            end = st.session_state["pdf_end"]
+            cover, unit, slug = report_title(display_name)
+            cube = rep.load_cube(model, table, end, progress=on_pdf)
+            on_pdf(0.62, "Hesablanır")
+            numbers = rep.compute(cube, cover, unit)
+            note, ai_msg = None, ""
+            if st.session_state.get("pdf_ai") and KEY_FILE.exists():
+                on_pdf(0.68, "Şərh yazılır (Opus 5.6)")
+                try:
+                    note = ai_mod.commentary(rep.to_text(numbers), KEY_FILE.read_text(encoding="utf-8").strip())
+                except ai_mod.AiError as exc:
+                    ai_msg = str(exc)
+            on_pdf(0.86, "Səhifələr çəkilir")
+            figures = rep.render(numbers, note)
+            target = EXPORTS / f"Bazar_Payi_{slug}_{end.replace('-', '_')}.pdf"
+            on_pdf(0.94, "PDF yazılır")
+            rep.save_pdf(figures, target)
+        except Exception as exc:
+            bar.empty()
+            known = type(exc).__name__ == "ReportError"
+            st.error(str(exc) if known else f"Hesabat alınmadı: {type(exc).__name__}: {exc}")
+        else:
+            bar.empty()
+            st.session_state["pdf"] = {"path": str(target), "pages": len(figures), "ai": ai_msg,
+                                       "seconds": time.monotonic() - started}
     if run:
         st.session_state.pop("result", None)
         st.session_state.pop("download", None)
@@ -343,6 +468,16 @@ with left:
                     st.code("\n".join(line for line in head if line), language=None)
                 except Exception as exc:
                     st.caption(f"Göstərilə bilmədi: {exc}")
+
+    pdf = st.session_state.get("pdf")
+    if pdf and Path(pdf["path"]).exists():
+        ppath = Path(pdf["path"])
+        with st.container(border=True):
+            st.markdown(f"**{ppath.name}** hazırdır · {pdf['pages']} səhifə · {pdf['seconds']:.0f} san")
+            if pdf.get("ai"):
+                st.caption(f"Şərh səhifəsi əlavə olunmadı: {pdf['ai']}")
+            st.download_button("PDF endir", data=ppath.read_bytes(), file_name=ppath.name, mime="application/pdf",
+                               type="primary", on_click="ignore")
 
 with right:
     with st.popover("Server"):
