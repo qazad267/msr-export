@@ -8,6 +8,7 @@ import hashlib
 import os
 import re
 import shutil
+import zipfile
 from pathlib import Path
 
 import pandas as pd
@@ -250,6 +251,13 @@ if res and Path(res["path"]).exists():
             st.warning(f"Fayl böyükdür ({size_mb:.0f} MB); illəri və ya sütunları azaldın.")
     if loaded:
         st.download_button("Endir", data=loaded[2], file_name=rpath.name, mime="application/zip")
+    with st.expander("Faylın ilk sətirləri"):
+        try:
+            with zipfile.ZipFile(rpath) as zf, zf.open(zf.namelist()[0]) as member:
+                head = [member.readline().decode("utf-8-sig", "replace").rstrip("\r\n") for _ in range(12)]
+            st.code("\n".join(line for line in head if line), language=None)
+        except Exception as exc:
+            st.caption(f"Göstərilə bilmədi: {exc}")
 
 with st.expander("Faylın içi haqqında"):
     st.caption(f"{display_name} · {stat.st_size / 1e6:.1f} MB · cədvəl: {table} · "
