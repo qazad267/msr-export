@@ -35,7 +35,6 @@ st.markdown(
     """
 <style>
   .block-container { max-width: 820px; padding-top: 2.6rem; padding-bottom: 4rem; }
-  html, body, [class*="st-"] { font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
   h1 { font-size: 2.1rem !important; font-weight: 650 !important; letter-spacing: -0.02em; margin-bottom: .1rem !important; }
   .msr-lede { color: #55645f; font-size: 1.02rem; margin: 0 0 1.6rem 0; }
   .msr-step { display: flex; align-items: baseline; gap: .6rem; margin: 1.7rem 0 .5rem 0; }
