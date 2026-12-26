@@ -137,9 +137,9 @@ def stored_files() -> dict:
 
 def short_name(display_name: str) -> str:
     """'Market Share Report -Kagiz_11.2026.xlsx' -> 'kgz 11.26' (the names used so far)."""
-    low = display_name.lower()
+    low = display_name.lower().replace("\u0307", "").replace("ı", "i")
     tag = None
-    for key, short in (("kagiz", "kgz"), ("kağız", "kgz"), ("hijyen", "hjy"), ("temizlik", "tmz"), ("təmizlik", "tmz")):
+    for key, short in (("kagiz", "kgz"), ("kağiz", "kgz"), ("hijyen", "hjy"), ("temizlik", "tmz"), ("təmizlik", "tmz")):
         if key in low:
             tag = short
             break
@@ -184,8 +184,8 @@ def report_modules():
 
 def report_title(display_name: str) -> tuple:
     """(title on the cover, volume unit, file name part)"""
-    low = display_name.lower()
-    for keys, title, unit, slug in ((("kagiz", "kağız"), "KAĞIZ", "vahid", "Kagiz"),
+    low = display_name.lower().replace("\u0307", "").replace("ı", "i")
+    for keys, title, unit, slug in ((("kagiz", "kağiz"), "KAĞIZ", "vahid", "Kagiz"),
                                     (("hijyen", "gigiyen"), "HİJYEN", "kq", "Hijyen"),
                                     (("temizlik", "təmizlik"), "TƏMİZLİK", "kq", "Temizlik")):
         if any(k in low for k in keys):
@@ -197,7 +197,8 @@ def save_api_key() -> None:
     """Button callback: keep the Claude API key on the server, never in the page."""
     value = (st.session_state.get("api_key_input") or "").strip()
     st.session_state["api_key_input"] = ""
-    if not value.startswith("sk-ant-") or len(value) < 30:
+    if (not value.startswith("sk-ant-") or len(value) < 30 or not value.isascii()
+            or any(ch.isspace() for ch in value)):
         st.session_state["_key_msg"] = "Bu, Claude API açarına oxşamır (sk-ant- ilə başlamalıdır)."
         return
     SETTINGS.mkdir(parents=True, exist_ok=True)
@@ -206,7 +207,6 @@ def save_api_key() -> None:
         os.chmod(KEY_FILE, 0o600)
     except OSError:
         pass
-    st.session_state["pdf_ai"] = True
     st.session_state["_key_msg"] = ""
 
 
@@ -321,7 +321,7 @@ all_cols = standard + extra
 # a different file -> start from the defaults again
 if st.session_state.get("_file") != str(source_path):
     for key in list(st.session_state):
-        if key in ("years", "result", "download", "pdf", "pdf_end") or str(key).startswith("col::"):
+        if key in ("years", "result", "download", "pdf", "pdf_end", "pdf_ai") or str(key).startswith("col::"):
             st.session_state.pop(key, None)
     st.session_state["_file"] = str(source_path)
 for name in all_cols:
@@ -359,7 +359,7 @@ with left:
     run = b_csv.button("CSV hazırla", type="primary", disabled=not ready)
     run_pdf = b_pdf.button("PDF hesabat")
     has_key = KEY_FILE.exists()
-    st.session_state.setdefault("pdf_ai", has_key)
+    st.session_state.setdefault("pdf_ai", False)      # the paid commentary is never on unless ticked
     if not has_key:
         st.session_state["pdf_ai"] = False
     if st.session_state.get("pdf_end") not in months:
@@ -367,7 +367,10 @@ with left:
     with b_set.popover("PDF ayarı"):
         st.selectbox("Hesabatın son ayı", months[::-1], key="pdf_end")
         st.caption("Hesabat bu ayla bitən 6 ayı keçən ilin eyni 6 ayı ilə müqayisə edir.")
-        st.checkbox("Sonda Opus 5.6 şərh səhifəsi", key="pdf_ai", disabled=not has_key)
+        st.caption("PDF yalnız «PDF hesabat» düyməsini basanda hazırlanır və pulsuzdur: rəqəmləri kod hesablayır.")
+        st.checkbox("Sonda Opus 5.6 şərh səhifəsi (ödənişli)", key="pdf_ai", disabled=not has_key)
+        st.caption("Şərh hər hesabat üçün API balansından təxminən $0.15–0.30 xərcləyir. "
+                   "Yalnız quş qoyanda əlavə olunur; hər yeni faylda yenidən sönülü gəlir.")
         if has_key:
             st.caption("Claude API açarı serverdə saxlanılıb. Şərh üçün yalnız hesablanmış rəqəmlər göndərilir.")
             st.button("Açarı sil", on_click=delete_api_key, type="tertiary")
@@ -398,8 +401,8 @@ with left:
                 on_pdf(0.68, "Şərh yazılır (Opus 5.6)")
                 try:
                     note = ai_mod.commentary(rep.to_text(numbers), KEY_FILE.read_text(encoding="utf-8").strip())
-                except ai_mod.AiError as exc:
-                    ai_msg = str(exc)
+                except Exception as exc:      # the report still comes out, without the commentary page
+                    ai_msg = str(exc) if isinstance(exc, ai_mod.AiError) else type(exc).__name__
             on_pdf(0.86, "Səhifələr çəkilir")
             figures = rep.render(numbers, note)
             target = EXPORTS / f"Bazar_Payi_{slug}_{end.replace('-', '_')}.pdf"
@@ -412,6 +415,7 @@ with left:
         else:
             bar.empty()
             st.session_state["pdf"] = {"path": str(target), "pages": len(figures), "ai": ai_msg,
+                                       "with_ai": note is not None,
                                        "seconds": time.monotonic() - started}
     if run:
         st.session_state.pop("result", None)
@@ -473,7 +477,8 @@ with left:
     if pdf and Path(pdf["path"]).exists():
         ppath = Path(pdf["path"])
         with st.container(border=True):
-            st.markdown(f"**{ppath.name}** hazırdır · {pdf['pages']} səhifə · {pdf['seconds']:.0f} san")
+            paid = " · Opus şərhi ilə (ödənişli)" if pdf.get("with_ai") else " · şərhsiz, pulsuz"
+            st.markdown(f"**{ppath.name}** hazırdır · {pdf['pages']} səhifə · {pdf['seconds']:.0f} san{paid}")
             if pdf.get("ai"):
                 st.caption(f"Şərh səhifəsi əlavə olunmadı: {pdf['ai']}")
             st.download_button("PDF endir", data=ppath.read_bytes(), file_name=ppath.name, mime="application/pdf",

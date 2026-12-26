@@ -106,6 +106,8 @@ def load_cube(model: "engine.Model", table: str, end: str,
                     work[key] = text.fillna("").str.strip().astype(object)
                 else:
                     work[key] = ""
+                if key in ("channel", "retailer", "subcat"):
+                    work[key] = work[key].replace("", "(boş)")
             work["vol"] = pd.to_numeric(part[vol_col], errors="coerce").fillna(0.0).astype("float64")
             work["val"] = pd.to_numeric(part[val_col], errors="coerce").fillna(0.0).astype("float64")
             # volume of the rows that have a value, so prices are not diluted by rows without one
@@ -149,7 +151,7 @@ def _kp(d: pd.DataFrame):
     return tot, own, pl
 
 
-def _two(df: pd.DataFrame) -> dict:
+def _two(df: pd.DataFrame, has_prev: bool = True) -> dict:
     """Now vs one year earlier for one slice."""
     ct, co, cp = _kp(df[df["per"] == "cur"])
     pt, po, pp_ = _kp(df[df["per"] == "prev"])
@@ -161,14 +163,16 @@ def _two(df: pd.DataFrame) -> dict:
     }
     out["dpp"] = out["share_cur"] - out["share_prev"]
     out["dpl"] = out["pl_cur"] - out["pl_prev"]
+    if not has_prev:                      # nothing to compare with: a "change" would be the whole volume
+        out["dvol"] = out["own_growth"] = out["growth"] = float("nan")
     return out
 
 
-def _by(df: pd.DataFrame, dim: str) -> List[dict]:
+def _by(df: pd.DataFrame, dim: str, has_prev: bool = True) -> List[dict]:
     rows = []
     for key, sub in df.groupby(dim, sort=False):
-        row = _two(sub)
-        row["name"] = str(key) if str(key) else "(boş)"
+        row = _two(sub, has_prev)
+        row["name"] = str(key)
         rows.append(row)
     return rows
 
@@ -221,55 +225,68 @@ def compute(df: pd.DataFrame, title: str, unit: str = "vahid") -> dict:
     """Every number shown in the report."""
     months: List[str] = list(df.attrs["cur"])
     cur = df[df["per"] == "cur"]
-    own = df[df["grp"] == "own"]
-    own_cur = own[own["per"] == "cur"]
+    own_cur = cur[cur["grp"] == "own"]
+    # "now vs a year earlier" only counts the months that exist on both sides, so that
+    # six months are never compared with four
+    have = set(df["m"])
+    pairs = [(c, p) for c, p in zip(months, df.attrs["prev"]) if c in have and p in have]
+    has_prev = bool(pairs)
+    if has_prev:
+        cmp = df[df["m"].isin({m for pair in pairs for m in pair})]
+    else:
+        cmp = cur
+    own = cmp[cmp["grp"] == "own"]
     data: dict = {
+        "compared": [c for c, _p in pairs],
+        "dropped": [c for c in months if c not in {x for x, _p in pairs}],
         "title": title, "unit": unit, "end": months[-1], "months": months,
         "labels": [MONTHS_AZ[int(m[5:7]) - 1] for m in months],
         "prev_range": f"{df.attrs['prev'][0]} – {df.attrs['prev'][-1]}",
         "cur_range": f"{months[0]} – {months[-1]}",
         "missing_months": [m for m in months if m not in set(cur["m"])],
-        "has_prev": bool((df["per"] == "prev").any()),
+        "has_prev": has_prev,
     }
-    data["total"] = _two(df)
+    data["total"] = _two(cmp, has_prev)
     data["sku_count"] = int(cur.loc[cur["vol"] > 0, "sku"].nunique())
 
     # ---- channels
-    channels = sorted(_by(df, "channel"), key=lambda r: -r["tot_cur"])
+    channels = sorted(_by(cmp, "channel", has_prev), key=lambda r: -r["tot_cur"])
     for row in channels:
         row["monthly"] = _mshare(cur[cur["channel"] == row["name"]], months)
     data["channels"] = [r for r in channels if r["tot_cur"] > 0][:3]
 
     # ---- sub-categories: the largest ones where we sell (or sold) something
-    subs = [r for r in _by(df, "subcat") if r["tot_cur"] > 0]
-    subs.sort(key=lambda r: (not (r["own_cur"] > 0 or r["own_prev"] > 0), -r["tot_cur"]))
+    subs = [r for r in _by(cmp, "subcat", has_prev) if r["tot_cur"] > 0]
+    subs.sort(key=lambda r: (-max(r["own_cur"], r["own_prev"]), -r["tot_cur"]))
     data["subcat_total"] = len(subs)
     subs = subs[:N_SUB]
     data["subcats"] = subs
 
     # ---- networks
-    rets = [r for r in _by(df, "retailer") if r["tot_cur"] > 0 or r["tot_prev"] > 0]
+    rets = [r for r in _by(cmp, "retailer", has_prev) if r["tot_cur"] > 0 and r["name"] != "(boş)"]
     rets.sort(key=lambda r: -r["tot_cur"])
     data["retailers"] = rets[:10]
     top_rets = [r["name"] for r in rets[:N_RET]]
 
     # ---- our SKUs by network
     sr = _cp(own.groupby(["sku", "retailer", "per"])["vol"].sum())
+    if not has_prev:
+        sr = sr.iloc[0:0]
     lost = sr[sr["d"] < 0].sort_values("d").head(10)
     gained = sr[sr["d"] > 0].sort_values("d", ascending=False).head(10)
     data["top_lost"] = [{"sku": s, "retailer": r, "d": float(d)} for (s, r), d in lost["d"].items()]
     data["top_gained"] = [{"sku": s, "retailer": r, "d": float(d)} for (s, r), d in gained["d"].items()]
 
     # ---- the two networks where we lost the most volume
-    pl = df[df["grp"] == "pl"]
+    pl = cmp[cmp["grp"] == "pl"]
     focus = sorted([r for r in rets if r["dvol"] < 0], key=lambda r: r["dvol"])[:2]
     pages = []
     for row in focus:
         name = row["name"]
-        if (name, ) and name in sr.index.get_level_values("retailer"):
+        if name in sr.index.get_level_values("retailer"):
             here = sr.xs(name, level="retailer")
         else:
-            here = sr.iloc[0:0].droplevel("retailer") if len(sr) else pd.DataFrame(columns=["cur", "prev", "d"])
+            here = pd.DataFrame({"cur": [], "prev": [], "d": []})
         monthly = (own_cur[own_cur["retailer"] == name].groupby(["sku", "m"])["vol"].sum()
                    .unstack("m", fill_value=0.0).reindex(columns=months, fill_value=0.0))
         lost_r = []
@@ -288,13 +305,13 @@ def compute(df: pd.DataFrame, title: str, unit: str = "vahid") -> dict:
     data["focus"] = pages
 
     # ---- gaps: growing segment (sub-category x pack size) where our share is under 10%
-    seg = _cp(df.groupby(["subcat", "weight", "per"])["vol"].sum())
-    seg_own = own_cur.groupby(["subcat", "weight"])["vol"].sum()
+    seg = _cp(cmp.groupby(["subcat", "weight", "per"])["vol"].sum())
+    seg_own = own[own["per"] == "cur"].groupby(["subcat", "weight"])["vol"].sum()
     seg["own"] = seg_own.reindex(seg.index).fillna(0.0)
     market_cur = data["total"]["tot_cur"] or 1.0
     gaps = seg[(seg["prev"] > 0) & (seg["cur"] > seg["prev"] * 1.05) & (seg["cur"] >= market_cur * 0.003)
                & (seg["own"] < seg["cur"] * 0.10)].sort_values("cur", ascending=False).head(4)
-    data["gaps"] = [{"name": f"{s} · {w}" if str(w) else str(s), "vol": float(r["cur"]),
+    data["gaps"] = [{"name": f"{cut(s, 22)} · {w}" if str(w) else str(s), "vol": float(r["cur"]),
                      "growth": _pct(r["cur"] - r["prev"], r["prev"]), "share": _pct(r["own"], r["cur"])}
                     for (s, w), r in gaps.iterrows()]
 
@@ -305,8 +322,10 @@ def compute(df: pd.DataFrame, title: str, unit: str = "vahid") -> dict:
     transfer = []
     for (sku, src), d in gained["d"].head(3).items():
         sub = sku_sub.get(sku)
+        if sub is None:
+            continue
         base = float(market_rs.get((src, sub), 0.0))
-        if sub is None or base <= 0:
+        if base <= 0:
             continue
         src_share = float(sku_r.get((sku, src), 0.0)) / base
         for target in [r["name"] for r in rets[:10]]:
@@ -325,7 +344,7 @@ def compute(df: pd.DataFrame, title: str, unit: str = "vahid") -> dict:
     # ---- early warning: three month-on-month drops in a row
     sku_m = (own_cur.groupby(["sku", "m"])["vol"].sum().unstack("m", fill_value=0.0)
              .reindex(columns=months, fill_value=0.0))
-    floor = data["total"]["own_cur"] / len(months) * 0.01
+    floor = float(own_cur["vol"].sum()) / len(months) * 0.01
     warn = []
     for sku, r in sku_m.iterrows():
         a, b, c, d = (float(r[m]) for m in months[-4:])
@@ -335,7 +354,7 @@ def compute(df: pd.DataFrame, title: str, unit: str = "vahid") -> dict:
     data["warnings"] = warn[:4]
 
     # ---- concentration and price
-    own_total = data["total"]["own_cur"] or 1.0
+    own_total = float(own_cur["vol"].sum()) or 1.0
     by_sku = own_cur.groupby("sku")["vol"].sum().sort_values(ascending=False)
     by_ret = own_cur.groupby("retailer")["vol"].sum().sort_values(ascending=False)
     prev = df[df["per"] == "prev"]
@@ -417,6 +436,7 @@ def p1(x: float) -> str:
 def pp(x: float) -> str:
     if _nan(x):
         return "–"
+    x = round(float(x), 1) + 0.0          # so that −0.04 prints as 0.0, not −0.0
     return ("+" if x > 0 else "−" if x < 0 else "") + f"{abs(x):.1f}"
 
 
@@ -426,7 +446,7 @@ def sp(x: float) -> str:
 
 
 def tone(x: float) -> str:
-    if _nan(x) or x == 0:
+    if _nan(x) or abs(x) < 0.05:
         return INK
     return GREEN if x > 0 else RED
 
@@ -444,8 +464,11 @@ def to_text(data: dict) -> str:
          f"ÜMUMİ: payımız {p1(t['share_cur'])} ({pp(t['dpp'])} pp, əvvəl {p1(t['share_prev'])}); bazar böyüməsi {sp(t['growth'])}; "
          f"bizim həcm {sp(t['own_growth'])} ({sg(t['dvol'])}); PL payı {p1(t['pl_cur'])} ({pp(t['dpl'])} pp); "
          f"bazar həcmi {n0(t['tot_cur'])}; bizim həcm {n0(t['own_cur'])}; SKU sayı {data['sku_count']}"]
-    if data["missing_months"]:
-        L.append("DİQQƏT: bu aylar faylda yoxdur: " + ", ".join(data["missing_months"]))
+    if not data["has_prev"]:
+        L.append("DİQQƏT: keçən ilin eyni dövrü faylda yoxdur, müqayisə rəqəmləri boşdur.")
+    elif data["dropped"]:
+        L.append("DİQQƏT: bu aylar müqayisəyə daxil deyil (özü və ya keçən ilki qarşılığı faylda yoxdur): "
+                 + ", ".join(data["dropped"]))
 
     def block(name: str, rows: List[dict]) -> None:
         L.append("")
@@ -474,9 +497,13 @@ def to_text(data: dict) -> str:
     L.append("3 AY ARDICIL ENİŞ: "
              + "; ".join(f"{x['sku']} {n0(x['from'])} → {n0(x['to'])} ({sp(x['pct'])})" for x in data["warnings"]))
     r = data["risk"]
+
+    def pr(v: float) -> str:
+        return "–" if _nan(v) else f"{v:.3f}"
+
     L.append(f"RİSK: həcmin {p1(r['top5_share'])} top 5 SKU-dan, {p1(r['top2_share'])} {' və '.join(r['top2_names'])} şəbəkələrindən. "
-             f"Qiymət: biz {r['price_own']:.3f}, PL {r['price_pl']:.3f}, bazar {r['price_all']:.3f}; "
-             f"keçən il biz {r['price_own_prev']:.3f}, PL {r['price_pl_prev']:.3f}")
+             f"Qiymət: biz {pr(r['price_own'])}, PL {pr(r['price_pl'])}, bazar {pr(r['price_all'])}; "
+             f"keçən il biz {pr(r['price_own_prev'])}, PL {pr(r['price_pl_prev'])}")
     L.append("")
     L.append("AYLIQ (" + ", ".join(data["months"]) + ")")
     L.append("  brend payı: " + " ".join(p1(x["brand"]) for x in data["trend"]))
@@ -551,7 +578,8 @@ def _style_axis(ax, percent: bool = False) -> None:
     for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
     ax.spines["bottom"].set_color(MUTED)
-    ax.tick_params(axis="both", colors=MUTED, labelsize=10, length=3)
+    ax.tick_params(axis="x", colors=MUTED, labelsize=10, length=3)
+    ax.tick_params(axis="y", colors=MUTED, labelsize=10, length=0)
     if percent:
         ax.yaxis.set_major_formatter(lambda v, _pos: f"{v:.0f}%")
 
@@ -563,21 +591,24 @@ def _line_chart(pg: Page, x, y, w, h, labels: List[str], series: List[tuple], pe
     pad = max((hi - lo) * 0.25, 2.0)
     ax.set_ylim(math.floor(lo - pad), math.ceil(hi + pad))
     xs = list(range(len(labels)))
-    for name, color, vals in series:
+    for k, (name, color, vals) in enumerate(series):
         ys = [float("nan") if _nan(v) else v for v in vals]
         ax.plot(xs, ys, color=color, lw=3, marker="o", ms=6.5, label=name, zorder=3)
+        above = k % 2 == 0                # neighbouring lines put their labels on opposite sides
         for xi, v in zip(xs, ys):
             if not _nan(v):
-                ax.annotate(f"{v:.1f}", (xi, v), xytext=(0, 9), textcoords="offset points", ha="center",
-                            fontsize=8.5, color=INK, fontfamily=SANS)
+                ax.annotate(f"{v:.1f}", (xi, v), xytext=(0, 9 if above else -9), textcoords="offset points",
+                            ha="center", va="bottom" if above else "top", fontsize=8.5, color=INK,
+                            fontfamily=SANS)
     ax.set_xticks(xs)
     ax.set_xticklabels(labels, fontfamily=SANS)
     ax.set_xlim(-0.5, len(labels) - 0.5)
     ax.grid(axis="y", color=LINE, lw=0.8)
     ax.set_axisbelow(True)
     _style_axis(ax, percent=percent)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.09), ncol=len(series), frameon=False,
-              prop={"family": SANS, "size": 10})
+    if series:
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.09), ncol=len(series), frameon=False,
+                  prop={"family": SANS, "size": 10})
 
 
 def _bar_chart(pg: Page, x, y, w, h, names: List[str], values: List[float], fmt: Callable[[float], str]) -> None:
@@ -588,14 +619,14 @@ def _bar_chart(pg: Page, x, y, w, h, names: List[str], values: List[float], fmt:
     ax.barh(ys, vals, color=[GREEN if v >= 0 else RED for v in vals], height=0.72, zorder=3)
     span = max([abs(v) for v in vals] + [1e-9])
     lo, hi = min(vals + [0.0]), max(vals + [0.0])
-    ax.set_xlim(lo - span * 0.22, hi + span * 0.22)
+    ax.set_xlim(lo - span * 0.38, hi + span * 0.38)
     for yi, v, raw in zip(ys, vals, values):
         if _nan(raw):
             continue
         ax.annotate(fmt(v), (v, yi), xytext=(6 if v >= 0 else -6, 0), textcoords="offset points",
                     ha="left" if v >= 0 else "right", va="center", fontsize=10, color=INK, fontfamily=SANS)
     ax.set_yticks(ys)
-    ax.set_yticklabels([cut(n, 18) for n in names], fontfamily=SANS)
+    ax.set_yticklabels([cut(n, 21) for n in names], fontfamily=SANS)
     ax.tick_params(axis="y", labelcolor=INK)
     ax.axvline(0, color=MUTED, lw=1.0, zorder=4)
     ax.grid(axis="x", color=LINE, lw=0.8)
@@ -607,7 +638,7 @@ def _bar_chart(pg: Page, x, y, w, h, names: List[str], values: List[float], fmt:
 def _cover(d: dict) -> Page:
     pg = Page(NAVY)
     t = d["total"]
-    pg.box(0.067, 0.18, 0.24, 0.056, RED, r=0.03)
+    pg.box(0.067, 0.18, 0.24, 0.056, RED, r=0.012)
     pg.text(0.187, 0.208, f"{d['title']} · {d['end']}", size=10.5, color="white", weight="bold", ha="center", va="center")
     pg.text(0.075, 0.285, "Bazar payı — aylıq analiz", size=40, color="white", weight="bold", family=SERIF)
     pg.text(0.075, 0.405, "Şəbəkə, kanal, format və SKU səviyyəsində · son 6 ayın müqayisəsi", size=14, color="#c5ced6")
@@ -622,8 +653,10 @@ def _cover(d: dict) -> Page:
         pg.text(x, 0.60, big, size=32, color="white", weight="bold", family=SERIF)
         pg.text(x, 0.70, small, size=11, color="#9aa7b3")
     foot = f"Son 6 ay kateqoriya həcmi {n0(t['tot_cur'])} {d['unit']} · {d['sku_count']} SKU · müqayisə: {d['prev_range']}"
-    if d["missing_months"]:
-        foot += " · faylda yoxdur: " + ", ".join(d["missing_months"])
+    if not d["has_prev"]:
+        foot += " · keçən ilin eyni dövrü faylda yoxdur, müqayisə rəqəmləri boşdur"
+    elif d["dropped"]:
+        foot += " · müqayisəyə daxil deyil: " + ", ".join(d["dropped"])
     pg.text(0.075, 0.905, foot, size=9.5, color="#8794a1")
     return pg
 
@@ -641,10 +674,12 @@ def _channels(d: dict) -> Page:
     for i, r in enumerate(cards):
         y = 0.205 + i * (height + gap)
         pg.box(0.67, y, 0.28, height, CARD, ec=LINE)
-        pg.label(0.695, y + 0.035, r["name"], color=tone(r["dpp"]))
-        pg.text(0.695, y + 0.075, f"{p1(r['share_prev'])} → {p1(r['share_cur'])}", size=20, weight="bold", family=SERIF)
-        pg.text(0.695, y + height - 0.105, f"Δ {pp(r['dpp'])} pp · həcm {sg(r['dvol'])}", size=11.5)
-        pg.text(0.695, y + height - 0.068, f"Bazar {sp(r['growth'])} · PL {pp(r['dpl'])} pp", size=11.5)
+        tight = height < 0.25             # three cards: less air between the lines
+        pg.label(0.695, y + (0.022 if tight else 0.035), r["name"], color=tone(r["dpp"]))
+        pg.text(0.695, y + (0.052 if tight else 0.075), f"{p1(r['share_prev'])} → {p1(r['share_cur'])}",
+                size=20, weight="bold", family=SERIF)
+        pg.text(0.695, y + height - (0.085 if tight else 0.105), f"Δ {pp(r['dpp'])} pp · həcm {sg(r['dvol'])}", size=11.5)
+        pg.text(0.695, y + height - (0.048 if tight else 0.068), f"Bazar {sp(r['growth'])} · PL {pp(r['dpl'])} pp", size=11.5)
     return pg
 
 
@@ -701,7 +736,7 @@ def _focus(d: dict, f: dict) -> Page:
     pg.text(0.667, 0.272, f"PL payı ({pp(k['dpl'])} pp)", size=10.5, color=MUTED)
 
     pg.label(0.048, 0.36, "İTİRDİYİMİZ SKU-LAR", color=RED)
-    pg.rows(0.048, 0.398, 0.443, [[(0.009, cut(x["sku"], 34), "left", INK, "normal"),
+    pg.rows(0.048, 0.398, 0.443, [[(0.009, cut(x["sku"], 29), "left", INK, "normal"),
                                    (0.248, x["label"], "left", MUTED, "normal"),
                                    (-0.009, sg(x["d"]), "right", RED, "bold")] for x in f["lost"]])
     pg.label(0.517, 0.36, "QAZANDIĞIMIZ SKU-LAR", color=GREEN)
@@ -736,7 +771,7 @@ def _signals(d: dict) -> Page:
     empty = [[(0.009, "Bu dövrdə uyğun sətir yoxdur", "left", MUTED, "normal")]]
     pg.label(0.048, 0.205, "BOŞLUQ — BAZAR BÖYÜYÜR, PAYIMIZ <10%", color=RED)
     pg.rows(0.048, 0.243, 0.455, [[(0.009, cut(x["name"], 30), "left", INK, "normal"),
-                                   (0.26, f"{n0(x['vol'])} · {sp(x['growth']).split('.')[0]}%", "left", MUTED, "normal"),
+                                   (0.26, f"{n0(x['vol'])} · {sg(round(x['growth']))}%", "left", MUTED, "normal"),
                                    (-0.009, p1(x["share"]), "right", INK, "bold")] for x in d["gaps"]] or empty)
     pg.label(0.048, 0.53, "ERKƏN XƏBƏRDARLIQ — 3 AY ARDICIL ENİŞ", color=RED)
     pg.rows(0.048, 0.568, 0.455, [[(0.009, cut(x["sku"], 30), "left", INK, "normal"),
@@ -751,7 +786,7 @@ def _signals(d: dict) -> Page:
     pg.label(0.545, 0.55, "Risk profili")
     para = (f"Həcmimizin {r['top5_share']:.0f}%-i top 5 SKU-dan, {r['top2_share']:.0f}%-i "
             f"{' və '.join(r['top2_names'])} şəbəkələrindən gəlir.")
-    pg.text(0.545, 0.605, "\n".join(textwrap.wrap(para, 56)), size=12.5, spacing=1.5)
+    pg.text(0.545, 0.60, "\n".join(textwrap.wrap(para, 48)), size=12, spacing=1.45)
 
     def price(v: float) -> str:
         return "–" if _nan(v) else f"{v:.3f}"
@@ -787,7 +822,7 @@ def _trend(d: dict) -> Page:
         para = (f"Brend payı {p1(first)} → {p1(last)}. Son ay {pp(step)} pp. Dövr içində "
                 f"{MONTHS_AZ_LONG[int(d['months'][hi[1]][5:7]) - 1]} piki ({p1(hi[0])}) və "
                 f"{MONTHS_AZ_LONG[int(d['months'][lo[1]][5:7]) - 1]} dibi ({p1(lo[0])}) arasında dalğalanma var.")
-        pg.text(0.655, 0.385, "\n".join(textwrap.wrap(para, 50)), size=10.5, spacing=1.45)
+        pg.text(0.655, 0.385, "\n".join(textwrap.wrap(para, 46)), size=10, spacing=1.45)
     pg.box(0.63, 0.525, 0.32, 0.335, CARD, ec=LINE)
     pg.label(0.655, 0.553, f"Həcm (aylıq, {d['unit']})")
     for i, x in enumerate(tr):
@@ -808,6 +843,8 @@ def _trend_tables(d: dict) -> Page:
             vals = "  ".join("–" if _nan(v) else f"{v:.1f}" for v in r["values"])
             if _nan(r["delta"]):
                 mark, color = "–", MUTED
+            elif abs(r["delta"]) < 0.05:
+                mark, color = "0.0", MUTED
             else:
                 mark = ("▲ " if r["delta"] >= 0 else "▼ ") + f"{abs(r['delta']):.1f}"
                 color = GREEN if r["delta"] >= 0 else RED
@@ -826,7 +863,8 @@ def _trend_tables(d: dict) -> Page:
     top = max(bottom + 0.05, 0.70)
     pg.box(0.52, top, 0.43, 0.165, CARD, ec=LINE)
     pg.label(0.545, top + 0.03, "6 ayda ən kəskin hərəkət")
-    pg.text(0.545, top + 0.095, "   ·   ".join(f"{cut(m['name'], 16)}: {pp(m['delta'])} pp" for m in d["movers"]), size=11.5)
+    pg.text(0.545, top + 0.068, "\n".join(f"{cut(m['name'], 30)}: {pp(m['delta'])} pp" for m in d["movers"]),
+            size=11, spacing=1.5)
     return pg
 
 
@@ -847,7 +885,7 @@ def _heat(d: dict) -> Page:
         for j, c in enumerate(h["cells"]):
             x = x0 + j * cw
             delta = c["delta"]
-            if _nan(delta) or not c["sized"]:
+            if _nan(delta) or not c["sized"] or abs(delta) < 0.05:
                 fill, ink = "#f4f5f7", MUTED
             elif abs(delta) >= 8:
                 fill, ink = (GREEN if delta > 0 else RED), "white"
@@ -863,8 +901,8 @@ def _heat(d: dict) -> Page:
     if d["heat_best"]:
         lines.append(f"Ən güclü irəliləyiş: {d['heat_best'][0]} · {d['heat_best'][1]} {pp(d['heat_best'][2])} pp")
     if d["heat_worst"]:
-        lines.append(f"ən sürətli eroziya: {d['heat_worst'][0]} · {d['heat_worst'][1]} {pp(d['heat_worst'][2])} pp")
-    pg.text(0.048, 0.862, "   ·   ".join(lines), size=11.5)
+        lines.append(f"Ən sürətli eroziya: {d['heat_worst'][0]} · {d['heat_worst'][1]} {pp(d['heat_worst'][2])} pp")
+    pg.text(0.048, 0.85, "\n".join(lines), size=11, spacing=1.35)
     pg.text(0.048, 0.918, "Yuxarıdakı rəqəm 6 aylıq dəyişim (pp), altdakı cari aydakı paydır. Boz xanalar şərh üçün çox kiçikdir.",
             size=9.5, color=MUTED, style="italic")
     return pg
@@ -875,20 +913,21 @@ def _commentary(d: dict, note: dict) -> Page:
     pg = Page()
     pg.head("Şərh və tövsiyələr", "Claude Opus 5.6 hesabatın rəqəmləri əsasında yazıb · qərardan əvvəl kommersiya ilə yoxlayın")
     pg.box(0.048, 0.20, 0.90, 0.10, NAVY)
-    pg.text(0.07, 0.25, "\n".join(textwrap.wrap(str(note.get("headline", "")), 120)[:2]), size=12.5, color="white",
+    pg.text(0.07, 0.25, "\n".join(textwrap.wrap(str(note.get("headline", "")), 96)[:2]), size=12.5, color="white",
             weight="bold", va="center", spacing=1.4)
     sections = list(note.get("sections", []))[:4]
     col_w = 0.90 / 2
     slots = [(0.048, 0.335), (0.048 + col_w + 0.01, 0.335), (0.048, 0.625), (0.048 + col_w + 0.01, 0.625)]
     for (x, y), sec in zip(slots, sections):
-        pg.label(x, y, str(sec.get("title", "")).upper(), color=RED)
+        pg.label(x, y, str(sec.get("title", "")).replace("i", "İ").upper(), color=RED)
         lines: List[str] = []
-        for point in list(sec.get("points", []))[:4]:
-            wrapped = textwrap.wrap(str(point), 78)
-            if wrapped:
-                lines.append("•  " + wrapped[0])
-                lines.extend("    " + w for w in wrapped[1:])
-        pg.text(x, y + 0.038, "\n".join(lines[:11]), size=10, spacing=1.45)
+        for point in list(sec.get("points", []))[:3]:
+            wrapped = textwrap.wrap(str(point), 64)
+            if not wrapped or len(lines) + len(wrapped) > 9:      # nine lines fit above the next section
+                break
+            lines.append("•  " + wrapped[0])
+            lines.extend("    " + w for w in wrapped[1:])
+        pg.text(x, y + 0.038, "\n".join(lines), size=10, spacing=1.45)
     return pg
 
 
