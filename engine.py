@@ -587,6 +587,179 @@ def _open_sink(path: Path, zipped: bool, inner_name: str) -> Iterator[io.TextIOB
 
 
 # --------------------------------------------------------------------------
+# "DAX Studio style" export: the flat file that used to be produced by hand
+#   SUMMARIZECOLUMNS(<columns>, 'DateTable'[Date], year filter,
+#                    "Vol", SUM(Database[kg]), "Val", SUM(Database[salesval]))
+# --------------------------------------------------------------------------
+STANDARD_COLUMNS = [
+    "category_name", "subcat1", "subcat2", "subcat3", "subcat4", "subcat5", "subcat6",
+    "weight", "Wg group", "firm", "firm2", "brand", "SKU",
+    "channel", "region", "sales_directory", "retailer2", "coverage/rest",
+]
+HIDDEN_COLUMNS = {"__xl_rownumber", "rownumber", "line_id", "source.name", "kg", "salesval",
+                  "date", "date (year)", "date (quarter)", "date (month index)", "date (month)"}
+
+
+def _ci(model: "Model", table: str) -> Dict[str, str]:
+    """lower-case name -> real column name"""
+    return {c.lower(): c for c in model.columns(table)}
+
+
+def find_sales_table(model: "Model") -> Optional[str]:
+    """The fact table: the one that has kg, salesval and date columns."""
+    for t in model.tables:
+        names = _ci(model, t)
+        if {"kg", "salesval", "date"}.issubset(names):
+            return t
+    return None
+
+
+def standard_columns(model: "Model", table: str) -> List[str]:
+    names = _ci(model, table)
+    return [names[c.lower()] for c in STANDARD_COLUMNS if c.lower() in names]
+
+
+def optional_columns(model: "Model", table: str) -> List[str]:
+    std = {c.lower() for c in STANDARD_COLUMNS}
+    return [c for c in model.columns(table) if c.lower() not in std and c.lower() not in HIDDEN_COLUMNS]
+
+
+def _as_datetime(s: pd.Series) -> pd.Series:
+    if pdt.is_datetime64_any_dtype(s):
+        return s
+    num = pd.to_numeric(s, errors="coerce")
+    if int(num.notna().sum()) == int(s.notna().sum()):      # Excel serial day numbers
+        return pd.to_datetime(num, unit="D", origin="1899-12-30")
+    return pd.to_datetime(s, errors="coerce")
+
+
+def available_years(model: "Model", table: str) -> List[int]:
+    date_col = _ci(model, table)["date"]
+    d = _as_datetime(model._load(table, [date_col])[date_col]).dropna()
+    return sorted(int(y) for y in d.dt.year.unique())
+
+
+def _fmt_text(s: pd.Series) -> pd.Series:
+    t = s.astype("string").fillna("").astype(object)
+    return '"' + t.str.replace('"', '""', regex=False) + '"'
+
+
+def _fmt_number(s: pd.Series) -> pd.Series:
+    num = pd.to_numeric(s, errors="coerce").astype("float64")
+
+    def one(v: float) -> str:
+        if v != v:
+            return ""
+        if v.is_integer() and abs(v) < 1e15:
+            return str(int(v))
+        return repr(v)
+
+    return num.map(one).astype(object)
+
+
+def _fmt_date(s: pd.Series) -> pd.Series:
+    d = _as_datetime(s)
+    txt = d.dt.strftime("%Y-%m-%d %H:%M:%S").astype(object)
+    return txt.where(d.notna(), "").map(lambda v: v + ".000" if v else "")
+
+
+def export_dax_style(model: "Model", table: str, columns: List[str], years: List[int],
+                     filters: Optional[Dict[str, List[str]]], out_path, inner_name: str = "export.csv",
+                     zipped: bool = True,
+                     progress: Optional[Callable[[int, Optional[int]], None]] = None) -> ExportResult:
+    """Group the sales table by `columns` + date, sum kg -> Vol and salesval -> Val,
+    drop rows with no sales, and write it the way DAX Studio writes a CSV."""
+    t0 = time.perf_counter()
+    names = _ci(model, table)
+    for need in ("kg", "salesval", "date"):
+        if need not in names:
+            raise ExportError(f"{table} cədvəlində '{need}' sütunu yoxdur.")
+    date_col, vol_col, val_col = names["date"], names["kg"], names["salesval"]
+    columns = list(dict.fromkeys(columns))
+    for c in columns:
+        if not model.has(table, c):
+            raise ExportError(f"Sütun modeldə yoxdur: {c}")
+    if not years:
+        raise ExportError("Ən azı bir il seçin.")
+    year_set = {int(y) for y in years}
+    flt = {c: {str(v) for v in vals} for c, vals in (filters or {}).items() if vals}
+    for c in flt:
+        if not model.has(table, c):
+            raise ExportError(f"Filtr sütunu modeldə yoxdur: {c}")
+
+    keys = columns + [date_col]
+    load_cols = list(dict.fromkeys(keys + [vol_col, val_col] + list(flt)))
+    total = model.row_count(table)
+    rows_read = 0
+    partials: List[pd.DataFrame] = []
+    partial_rows = 0
+
+    def aggregate(frames: List[pd.DataFrame]) -> pd.DataFrame:
+        df = pd.concat(frames, ignore_index=True)
+        # min_count=1: a group whose values are all empty stays empty (BLANK in DAX)
+        return df.groupby(keys, dropna=False, sort=False, observed=True)[["Vol", "Val"]].sum(min_count=1).reset_index()
+
+    chunks = model.px.iter_table(table, columns=load_cols, chunk_size=CHUNK_ROWS, strings_as_categorical=False)
+    for chunk in chunks:
+        rows_read += len(chunk)
+        dates = _as_datetime(chunk[date_col])
+        keep = dates.dt.year.isin(year_set)
+        for c, allowed in flt.items():
+            keep &= as_str(chunk[c], model.dtype(table, c)).isin(allowed)
+        chunk = chunk[keep]
+        if len(chunk):
+            work = pd.DataFrame(index=chunk.index)
+            for c in columns:
+                work[c] = _coerce(chunk[c], model.dtype(table, c))
+            work[date_col] = dates[keep]
+            work["Vol"] = pd.to_numeric(chunk[vol_col], errors="coerce").astype("float64")
+            work["Val"] = pd.to_numeric(chunk[val_col], errors="coerce").astype("float64")
+            part = aggregate([work])
+            partials.append(part)
+            partial_rows += len(part)
+            if partial_rows > REAGG_ROWS:
+                merged = aggregate(partials)
+                partials, partial_rows = [merged], len(merged)
+        if progress:
+            progress(rows_read, total)
+
+    if partials:
+        final = aggregate(partials)
+        final = final[final["Vol"].notna() | final["Val"].notna()]
+        try:
+            final = final.sort_values(keys, kind="stable", na_position="last")
+        except Exception:
+            pass
+        final = final.reset_index(drop=True)
+    else:
+        final = pd.DataFrame(columns=keys + ["Vol", "Val"])
+
+    header = ",".join(columns + ["Date", "Vol", "Val"])
+    parts: List[pd.Series] = []
+    for c in columns:
+        numeric = model.dtype(table, c) in NUMERIC_TYPES
+        parts.append(_fmt_number(final[c]) if numeric else _fmt_text(final[c]))
+    parts.append(_fmt_date(final[date_col]))
+    parts.append(_fmt_number(final["Vol"]))
+    parts.append(_fmt_number(final["Val"]))
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with _atomic_target(out_path) as tmp_path, _open_sink(tmp_path, zipped, inner_name) as fh:
+        fh.write(header + "\r\n")
+        if len(final):
+            lines = parts[0].str.cat(parts[1:], sep=",")
+            step = 200_000
+            for start in range(0, len(lines), step):
+                fh.write("\r\n".join(lines.iloc[start:start + step].tolist()) + "\r\n")
+
+    sums = {"Vol": float(final["Vol"].sum()) if len(final) else 0.0,
+            "Val": float(final["Val"].sum()) if len(final) else 0.0}
+    return ExportResult(path=str(out_path), rows_read=rows_read, rows_written=int(len(final)),
+                        sums=sums, warnings=[], seconds=time.perf_counter() - t0)
+
+
+# --------------------------------------------------------------------------
 # profiles and reconciliation
 # --------------------------------------------------------------------------
 def safe_name(name: str, default: str = "export") -> str:
