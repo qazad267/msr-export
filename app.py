@@ -236,6 +236,11 @@ if table is None:
     st.error("Bu faylda satış cədvəli (kg, salesval və date sütunları olan) tapılmadı.")
     st.stop()
 
+if st.query_params.get("diag"):
+    import diag
+    diag.render(model, table)
+    st.stop()
+
 standard = engine.standard_columns(model, table)
 extra = engine.optional_columns(model, table)
 all_cols = standard + extra
