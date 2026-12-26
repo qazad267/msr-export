@@ -730,11 +730,11 @@ def export_dax_style(model: "Model", table: str, columns: List[str], years: List
                 merged = aggregate(partials)
                 partials, partial_rows = [merged], len(merged)
         if total:
-            tell(0.02 + 0.73 * min(rows_read / total, 1.0), f"Oxunur: {rows_read:,} / {total:,} sətir")
+            tell(0.02 + 0.33 * min(rows_read / total, 1.0), f"Oxunur: {rows_read:,} / {total:,} sətir")
         else:
-            tell(0.4, f"Oxunur: {rows_read:,} sətir")
+            tell(0.2, f"Oxunur: {rows_read:,} sətir")
 
-    tell(0.78, "Qruplaşdırılır")
+    tell(0.37, "Qruplaşdırılır")
     if partials:
         final = aggregate(partials)
         final = final[final["Vol"].notna() | final["Val"].notna()]
@@ -746,28 +746,29 @@ def export_dax_style(model: "Model", table: str, columns: List[str], years: List
     else:
         final = pd.DataFrame(columns=keys + ["Vol", "Val"])
 
-    tell(0.84, f"CSV hazırlanır: {len(final):,} sətir")
+    n_out = int(len(final))
+    tell(0.42, f"CSV yazılır: 0 / {n_out:,} sətir")
     header = ",".join(columns + ["Date", "Vol", "Val"])
-    parts: List[pd.Series] = []
-    for c in columns:
-        numeric = model.dtype(table, c) in NUMERIC_TYPES
-        parts.append(_fmt_number(final[c]) if numeric else _fmt_text(final[c]))
-    parts.append(_fmt_date(final[date_col]))
-    parts.append(_fmt_number(final["Vol"]))
-    parts.append(_fmt_number(final["Val"]))
+    numeric_cols = {c for c in columns if model.dtype(table, c) in NUMERIC_TYPES}
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with _atomic_target(out_path) as tmp_path, _open_sink(tmp_path, zipped, inner_name) as fh:
         fh.write(header + "\r\n")
-        if len(final):
+        # format and write in slices, so progress moves steadily and memory stays low
+        step = 50_000
+        for start in range(0, n_out, step):
+            piece = final.iloc[start:start + step]
+            parts: List[pd.Series] = []
+            for c in columns:
+                parts.append(_fmt_number(piece[c]) if c in numeric_cols else _fmt_text(piece[c]))
+            parts.append(_fmt_date(piece[date_col]))
+            parts.append(_fmt_number(piece["Vol"]))
+            parts.append(_fmt_number(piece["Val"]))
             lines = parts[0].str.cat(parts[1:], sep=",")
-            tell(0.9, "Fayla yazılır")
-            step = 100_000
-            for start in range(0, len(lines), step):
-                fh.write("\r\n".join(lines.iloc[start:start + step].tolist()) + "\r\n")
-                done = min(start + step, len(lines))
-                tell(0.9 + 0.09 * done / len(lines), f"Fayla yazılır: {done:,} / {len(lines):,} sətir")
+            fh.write("\r\n".join(lines.tolist()) + "\r\n")
+            done = min(start + step, n_out)
+            tell(0.42 + 0.57 * done / n_out, f"CSV yazılır: {done:,} / {n_out:,} sətir")
     tell(1.0, "Hazırdır")
 
     sums = {"Vol": float(final["Vol"].sum()) if len(final) else 0.0,

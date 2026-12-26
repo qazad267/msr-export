@@ -44,7 +44,8 @@ st.markdown(
   div[data-testid="stVerticalBlock"] { gap: .55rem; }
   div[data-testid="stCheckbox"] { min-height: 1.6rem; }
   div[data-testid="stCheckbox"] label p { font-size: .93rem; }
-  div[data-testid="stMetricValue"] { font-variant-numeric: tabular-nums; font-weight: 640; font-size: 1.45rem; }
+  div[data-testid="stMetricValue"] { font-variant-numeric: tabular-nums; font-weight: 640; font-size: 1.12rem; }
+  div[data-testid="stMetricValue"] > div { overflow: visible; text-overflow: clip; white-space: nowrap; }
   div[data-testid="stMetricLabel"] p { font-size: .8rem; }
   div[data-testid="stFileUploaderDropzone"] { border: 1.5px dashed #b9c8bf; background: #f3f7f2; padding: .55rem .8rem; min-height: 0; }
   .stButton > button[kind="primary"], .stDownloadButton > button { font-weight: 620; padding: .5rem 1.3rem; }
